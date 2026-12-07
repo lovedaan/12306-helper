@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+_*.py
+
+# 运行时数据（含会话 Cookie 与订单隐私数据，禁止上传）
+backend/data/
+*.log
+
+# Node
+node_modules/
+dist/
+package-lock.json.bak
+
+# IDE
+.idea/
+.vscode/
+Thumbs.db

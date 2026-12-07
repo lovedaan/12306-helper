@@ -1,0 +1,52 @@
+:root {
+  --brand: #3b82f6;
+}
+
+* { box-sizing: border-box; }
+
+html, body, #app {
+  height: 100%;
+  margin: 0;
+  font-family: 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  background: #f3f5f9;
+}
+
+.page-card {
+  background: #fff;
+  border-radius: 12px;
+  padding: 20px 24px;
+  box-shadow: 0 1px 4px rgba(31, 45, 61, 0.08);
+}
+
+.page-title {
+  font-size: 18px;
+  font-weight: 600;
+  color: #1f2d3d;
+  margin: 0 0 16px;
+}
+
+.flex-between { display: flex; align-items: center; justify-content: space-between; }
+
+.seat-cell { font-size: 12px; }
+.seat-cell .label { color: #909399; margin-right: 4px; }
+.seat-cell .count { font-weight: 600; }
+.count-plenty { color: #67c23a; }
+.count-few { color: #e6a23c; }
+.count-none { color: #c0c4cc; }
+
+.log-box {
+  background: #0d1117;
+  color: #c9d1d9;
+  border-radius: 8px;
+  padding: 14px;
+  height: 380px;
+  overflow-y: auto;
+  font-family: Consolas, 'Courier New', monospace;
+  font-size: 13px;
+  line-height: 1.7;
+}
+.log-line .time { color: #8b949e; margin-right: 8px; }
+.log-line .level-info { color: #58a6ff; }
+.log-line .level-success { color: #3fb950; }
+.log-line .level-warn { color: #d29922; }
+.log-line .level-error { color: #f85149; }
