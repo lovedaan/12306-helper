@@ -1,22 +1,47 @@
 @echo off
-chcp 65001 >nul
-title 12306 è´­ç¥¨åŠ©æ‰‹
-echo ================================================
-echo   12306 è´­ç¥¨åŠ©æ‰‹ ä¸€é”®å¯åŠ¨
-echo ================================================
-
+title 12306 ¹ºÆ±ÖúÊÖ Ò»¼üÆô¶¯
 cd /d "%~dp0"
 
-echo [1/2] å¯åŠ¨åŽç«¯ (http://127.0.0.1:8000) ...
-start "12306-backend" cmd /c "cd backend && python main.py > server.log 2>&1"
+echo ============================================
+echo   12306 ¹ºÆ±ÖúÊÖ Ò»¼üÆô¶¯
+echo ============================================
+echo.
 
-echo [2/2] å¯åŠ¨å‰ç«¯ (http://localhost:5173) ...
-start "12306-frontend" cmd /c "cd frontend && npm run dev > dev.log 2>&1"
+where python >nul 2>nul
+if errorlevel 1 (
+    echo [´íÎó] Î´¼ì²âµ½ Python£¬ÇëÏÈ°²×° Python 3.10+ ²¢¼ÓÈë PATH
+    pause
+    exit /b 1
+)
+where node >nul 2>nul
+if errorlevel 1 (
+    echo [´íÎó] Î´¼ì²âµ½ Node.js£¬ÇëÏÈ°²×° Node 18+ ²¢¼ÓÈë PATH
+    pause
+    exit /b 1
+)
+for /f "delims=v tokens=2" %%i in ('node -v') do set "NODE_VER=%%i"
+for /f "delims=. tokens=1" %%a in ("%NODE_VER%") do set "NODE_MAJOR=%%a"
+if %NODE_MAJOR% LSS 18 (
+    echo [´íÎó] µ±Ç° Node °æ±¾ %NODE_VER% ¹ýµÍ£¬Ç°¶Ë Vite ÐèÒª Node 18 ¼°ÒÔÉÏ¡£
+    echo        Èç¹û×°ÓÐ nvm£¬ÇëÏÈÖ´ÐÐ: nvm use 18
+    pause
+    exit /b 1
+)
+if not exist "backend\data" mkdir "backend\data"
 
-timeout /t 8 /nobreak >nul
-start http://localhost:5173
+echo [1/2] Æô¶¯ºó¶Ë http://127.0.0.1:8000 ...
+start "12306-backend" cmd /k "cd /d %~dp0backend && python main.py"
+
+echo [2/2] Æô¶¯Ç°¶Ë http://localhost:5173 ...
+start "12306-frontend" cmd /k "cd /d %~dp0frontend && npm run dev"
 
 echo.
-echo å·²å¯åŠ¨ï¼æµè§ˆå™¨å°†è‡ªåŠ¨æ‰“å¼€ http://localhost:5173
-echo å…³é—­æ–¹æ³•ï¼šå…³é—­å¼¹å‡ºçš„ "12306-backend" å’Œ "12306-frontend" çª—å£
+echo ÕýÔÚµÈ´ý·þÎñÆô¶¯£¨Ô¼ 10 Ãë£©...
+timeout /t 10 /nobreak >nul
+start "" http://localhost:5173
+
+echo.
+echo ÒÑÆô¶¯£¡ä¯ÀÀÆ÷½«×Ô¶¯´ò¿ª http://localhost:5173
+echo Í£Ö¹·½·¨£ºÖ±½Ó¹Ø±Õµ¯³öµÄ 12306-backend / 12306-frontend Á½¸ö´°¿Ú
+echo.
 pause
