@@ -43,6 +43,7 @@ class TicketTask(Base):
     to_station_name: Mapped[str] = mapped_column(String(32), default="")
     train_date: Mapped[str] = mapped_column(String(10))         # YYYY-MM-DD
     release_time: Mapped[str | None] = mapped_column(String(19), nullable=True)  # YYYY-MM-DD HH:MM:SS
+    stop_time: Mapped[str | None] = mapped_column(String(19), nullable=True)     # 截止时间 STOP_AT，到点自动停止
     train_codes: Mapped[list] = mapped_column(JSON, default=list)   # 车次优先级 ["G101","G103"]
     seat_types: Mapped[list] = mapped_column(JSON, default=list)    # 席别代码优先级 ["M","O"]
     passengers: Mapped[list] = mapped_column(JSON, default=list)    # [{"name","id_no","id_type_code","mobile","ticket_type"}]

@@ -9,7 +9,7 @@
 import asyncio
 import time
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from sqlalchemy import select
 
@@ -27,6 +27,12 @@ from app.services.query_service import (
     match_seats,
     query_trains,
 )
+
+# 12306 服务时段（夜间维护不可查询）：23:00 - 次日 06:30 自动暂停轮询
+NIGHT_START_HOUR = 23
+NIGHT_END_HOUR = 6
+NIGHT_END_MINUTE = 30
+ORDER_FAIL_BLACKLIST_SECONDS = 600  # 下单失败车次黑屋时长（秒）
 
 HOT_QUERY_INTERVAL = 0.25      # 热身窗口查询间隔
 PRE_QUERY_SECONDS = 1.5        # 开售前热身查询起点
@@ -50,6 +56,8 @@ class GrabScheduler:
         self.clock = ServerClock("https://kyfw.12306.cn/otn/leftTicket/init")
         self._cand_cooldown_until: dict[int, float] = {}  # task_id -> 冷却截止时间戳
         self._query_fail: dict[int, int] = {}             # task_id -> 连续查询失败次数（退避用）
+        self._train_blacklist: dict[int, dict[str, float]] = {}  # task_id -> {train_no: 黑屋截止}
+        self._night_logged: dict[int, bool] = {}          # task_id -> 夜间提示是否已打印
 
     async def _refresh_pacer(self):
         """全局查询节流：取所有运行中任务的最小间隔（FairTicket 全局起点限速思路）"""
@@ -252,12 +260,36 @@ class GrabScheduler:
         interval = max(task.query_interval or 2.0, MIN_QUERY_INTERVAL)
         ip_manager.pacer.set_min_interval(interval)
         retry_count = 0
+        stop_dt = self._parse_stop_time(task)
         while True:
             async with AsyncSessionLocal() as session:
                 t = await session.get(TicketTask, task_id)
                 if not t or t.status != "running":
                     self.log(task_id, "info", "任务状态已变更，退出轮询")
                     return
+            # 截止时间（FairTicket STOP_AT 思路）：到点自动停止，防止任务无限跑
+            if stop_dt and datetime.now(TZ_SH) >= stop_dt:
+                self.log(task_id, "warn", f"已到达任务截止时间 {stop_dt.strftime('%m-%d %H:%M')}，任务自动停止")
+                await self._set_status(task_id, "stopped", f"到达截止时间 {stop_dt.strftime('%m-%d %H:%M')} 自动停止")
+                await notify.send_all(
+                    f"【12306助手】任务已到截止时间",
+                    f"{task.train_date} {task.name} 已到截止时间自动停止，未抢到车票。",
+                )
+                return
+            # 12306 夜间维护时段（23:00-06:30）自动静默，避免无效请求
+            now_cn = datetime.now(TZ_SH)
+            if now_cn.hour >= NIGHT_START_HOUR or (now_cn.hour < NIGHT_END_HOUR) or (
+                now_cn.hour == NIGHT_END_HOUR and now_cn.minute < NIGHT_END_MINUTE
+            ):
+                if not self._night_logged.get(task_id):
+                    self.log(task_id, "info", "当前为 12306 夜间维护时段（23:00-06:30），轮询已暂停，服务恢复后自动继续")
+                    self._night_logged[task_id] = True
+                await asyncio.sleep(60)
+                continue
+            if self._night_logged.get(task_id):
+                self.log(task_id, "info", "12306 服务已恢复，轮询继续")
+                self._night_logged[task_id] = False
+
             await ip_manager.pacer.wait()  # 全局节流 + 随机抖动
             found = await self._query_once(task_id, task, client, auto_submit=task.auto_submit)
             if found:
@@ -270,6 +302,19 @@ class GrabScheduler:
             # 查询连续失败退避（py12306 思路）：失败越多睡得越久，上限 10s
             extra = min(self._query_fail.get(task_id, 0) * 1.0, 10.0)
             await asyncio.sleep(interval + extra)
+
+    @staticmethod
+    def _parse_stop_time(task: TicketTask) -> datetime | None:
+        """解析任务截止时间（STOP_AT，FairTicket 思路）"""
+        raw = (task.stop_time or "").strip()
+        if not raw:
+            return None
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+            try:
+                return datetime.strptime(raw, fmt).replace(tzinfo=TZ_SH)
+            except ValueError:
+                continue
+        return None
 
     async def _query_once(self, task_id: int, task: TicketTask, client, auto_submit: bool) -> bool:
         """单轮查询；命中有票→直接下单；无票/下单失败且开启候补→自动提交候补。
@@ -286,6 +331,10 @@ class GrabScheduler:
             return False
 
         matched = match_seats(trains, task.train_codes or [], task.seat_types or [])
+        # 下单失败的黑屋车次本轮跳过（testerSunshine 小黑屋思路，10 分钟后自动出屋）
+        black = self._train_blacklist.get(task_id, {})
+        now_ts = time.time()
+        matched = [m for m in matched if black.get(m[0].train_no, 0) < now_ts]
         if matched:
             train, seat_key, count = matched[0]
             seat_label = CODE_LABELS.get(SEAT_CODES.get(seat_key, ""), seat_key)
@@ -298,7 +347,7 @@ class GrabScheduler:
             if not auto_submit:
                 self.log(task_id, "info", "已关闭自动提交，请前往 12306 手动购票")
                 await self._set_status(task_id, "success", f"发现余票: {train.train_code} {seat_label}")
-                await notify.send_mail(
+                await notify.send_all(
                     "【12306助手】发现余票",
                     f"{task.train_date} {train.train_code} {task.from_station_name}->{task.to_station_name} "
                     f"{seat_label} 余票 {count}，请尽快手动购票。",
@@ -325,6 +374,10 @@ class GrabScheduler:
                 )
             except Exception as e:
                 self.log(task_id, "error", f"下单失败: {e}")
+                # 下单失败的车次拉入黑屋 10 分钟，避免轮询反复命中反复失败（testerSunshine 小黑屋思路）
+                self._train_blacklist.setdefault(task_id, {})[train.train_no] = (
+                    time.time() + ORDER_FAIL_BLACKLIST_SECONDS
+                )
                 if self._is_login_expired(str(e)):
                     self.log(task_id, "error", "12306 登录已失效，任务已自动暂停。请重新扫码登录后再启动任务")
                     await self._set_status(task_id, "paused", "登录已失效，请重新扫码登录")
@@ -337,7 +390,7 @@ class GrabScheduler:
                 self.log(task_id, "success", f"🎉 抢票成功！订单号 {order_id}，请 30 分钟内到 12306 支付")
                 await self._set_status(task_id, "success", f"抢票成功，订单号 {order_id}")
                 await self._save_order(task, train, seat_key, order_id)
-                await notify.send_mail(
+                await notify.send_all(
                     "【12306助手】抢票成功！",
                     f"{task.train_date} {train.train_code} {task.from_station_name}->{task.to_station_name} "
                     f"{seat_label} 抢票成功！\n订单号: {order_id}\n请在 30 分钟内登录 12306 完成支付。",
@@ -353,6 +406,8 @@ class GrabScheduler:
                 trains, task.train_codes or [], task.seat_types or [],
                 train_date=task.train_date,
             )
+            # 黑屋车次的候补同样跳过
+            candidates = [c for c in candidates if black.get(c["train_no"], 0) < now_ts]
             if candidates:
                 cand_desc = ",".join(f"{c['train_code']}({c['seat_code']})" for c in candidates)
                 self.log(task_id, "info", f"无余票，发现可候补车次: {cand_desc}，提交候补订单")
@@ -377,7 +432,7 @@ class GrabScheduler:
                 )
                 await self._set_status(task_id, "success", f"候补下单成功: {trains_str}")
                 await self._save_candidate_order(task, result)
-                await notify.send_mail(
+                await notify.send_all(
                     "【12306助手】候补下单成功！",
                     f"{task.train_date} {task.from_station_name}->{task.to_station_name}\n"
                     f"候补车次: {trains_str}\n"

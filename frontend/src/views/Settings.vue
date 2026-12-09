@@ -73,8 +73,22 @@
           <el-button :loading="testing" @click="test">发送测试邮件</el-button>
         </el-form-item>
       </el-form>
+      <el-divider />
+      <h3 class="page-title">微信推送（Server酱）</h3>
+      <el-form label-width="100px">
+        <el-form-item label="启用推送">
+          <el-switch v-model="f.serverchan_enabled" />
+        </el-form-item>
+        <el-form-item label="SendKey">
+          <el-input v-model="f.serverchan_key" placeholder="在 https://sct.ftqq.com 免费获取" />
+        </el-form-item>
+        <el-form-item>
+          <el-button type="primary" :loading="saving" @click="save">保存设置</el-button>
+          <span class="hint">开启后：发现余票 / 抢票成功 / 候补下单成功 / 截止停止 都会同时推送到微信</span>
+        </el-form-item>
+      </el-form>
       <el-alert type="info" :closable="false"
-        title="QQ邮箱：设置→账户→开启SMTP服务获取授权码；163邮箱：设置→POP3/SMTP开启并获取授权码" />
+        title="QQ邮箱：设置→账户→开启SMTP服务获取授权码；Server酱：sct.ftqq.com 微信扫码登录后复制 SendKey" />
     </div>
   </div>
 </template>
@@ -88,6 +102,7 @@ import { getNotifySettings, saveNotifySettings, testNotify, getIpStatus, getIpSe
 const f = ref({
   enabled: false, smtp_host: '', smtp_port: 465, use_ssl: true,
   username: '', password: '', sender: '', receiver: '',
+  serverchan_enabled: false, serverchan_key: '',
 })
 const saving = ref(false)
 const testing = ref(false)
@@ -179,5 +194,6 @@ async function test() {
 .ip-status { color: #909399; font-size: 12px; margin-left: 12px; }
 .ip-hint { color: #c0c4cc; font-size: 12px; }
 .ip-list { display: flex; flex-wrap: wrap; gap: 4px; }
+.hint { color: #909399; font-size: 12px; margin-left: 12px; }
 </style>
 

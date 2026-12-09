@@ -18,6 +18,11 @@
         <div class="hint">开售前 3 分钟自动复查登录，前 1 分钟自动校准服务器时间，开售瞬间 0.25s 高频抢票</div>
       </el-form-item>
 
+      <el-form-item label="截止时间">
+        <el-date-picker v-model="f.stop_time" type="datetime" value-format="YYYY-MM-DD HH:mm:ss" format="YYYY-MM-DD HH:mm:ss" placeholder="可选，到点自动停止任务" style="width: 100%" />
+        <div class="hint">到达截止时间后任务自动停止并通知（防止无限轮询）；12306 夜间维护时段（23:00-06:30）会自动暂停</div>
+      </el-form-item>
+
       <el-form-item label="车次">
         <el-select v-model="f.train_codes" multiple filterable allow-create placeholder="输入或从查询页带入车次，可多选（顺序=优先级）" style="width: 100%">
           <el-option v-for="t in candidateTrains" :key="t" :label="t" :value="t" />
@@ -96,7 +101,7 @@ const selectedPassengers = ref([])
 const candidateTrains = ref([])
 
 const f = ref({
-  train_date: '', mode: 'poll', release_time: null, train_codes: [], seat_types: ['second'],
+  train_date: '', mode: 'poll', release_time: null, stop_time: null, train_codes: [], seat_types: ['second'],
   auto_submit: true, allow_candidate: false, query_interval: 2, max_retry: 0,
 })
 
@@ -191,6 +196,7 @@ async function submit() {
       to_station_name: train.to_name || train.to_station || '',
       train_date: f.value.train_date,
       release_time: f.value.release_time,
+      stop_time: f.value.stop_time,
       train_codes: f.value.train_codes,
       seat_types: f.value.seat_types,
       passengers: chosen.map((p) => ({

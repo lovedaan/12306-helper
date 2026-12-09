@@ -26,6 +26,7 @@ async def init_db():
         # 轻量迁移：为旧库补充新增列（失败说明已存在，忽略）
         migrations = [
             "ALTER TABLE ticket_tasks ADD COLUMN allow_candidate BOOLEAN DEFAULT 0",
+            "ALTER TABLE ticket_tasks ADD COLUMN stop_time VARCHAR(19)",
         ]
         for stmt in migrations:
             try:

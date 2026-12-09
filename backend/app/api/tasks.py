@@ -28,6 +28,7 @@ class TaskCreate(BaseModel):
     to_station_name: str = ""
     train_date: str
     release_time: str | None = None
+    stop_time: str | None = None  # 截止时间，到点自动停止
     train_codes: list[str] = []
     seat_types: list[str] = []          # 席别 key: business/first/second/hard_sleep...
     passengers: list[PassengerIn] = []
@@ -49,6 +50,7 @@ def _to_dict(t: TicketTask) -> dict:
         "to_station_name": t.to_station_name,
         "train_date": t.train_date,
         "release_time": t.release_time,
+        "stop_time": t.stop_time,
         "train_codes": t.train_codes or [],
         "seat_types": t.seat_types or [],
         "passengers": t.passengers or [],
@@ -91,6 +93,7 @@ async def create_task(body: TaskCreate, user: User = Depends(get_current_user), 
         to_station_name=body.to_station_name,
         train_date=body.train_date,
         release_time=body.release_time,
+        stop_time=body.stop_time,
         train_codes=body.train_codes,
         seat_types=body.seat_types,
         passengers=[p.model_dump() for p in body.passengers],
@@ -116,7 +119,7 @@ async def update_task(task_id: int, body: TaskCreate, user: User = Depends(get_c
         raise HTTPException(status_code=400, detail="运行中的任务不能修改，请先停止")
     for field in (
         "name", "mode", "from_station", "from_station_name", "to_station", "to_station_name",
-        "train_date", "release_time", "train_codes", "seat_types", "auto_submit",
+        "train_date", "release_time", "stop_time", "train_codes", "seat_types", "auto_submit",
         "allow_candidate", "query_interval", "purpose_codes", "max_retry",
     ):
         setattr(task, field, getattr(body, field))

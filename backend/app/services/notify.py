@@ -1,10 +1,12 @@
-"""邮件通知服务（SMTP）"""
+"""通知服务：邮件（SMTP）+ Server酱 微信推送"""
 import asyncio
 import json
 import smtplib
 from email.header import Header
 from email.mime.text import MIMEText
 from email.utils import formataddr
+
+import httpx
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,6 +25,9 @@ DEFAULT_SETTINGS = {
     "password": "",
     "sender": "",
     "receiver": "",
+    # Server酱（https://sct.ftqq.com 获取 SendKey，微信接收推送）
+    "serverchan_enabled": False,
+    "serverchan_key": "",
 }
 
 
@@ -70,6 +75,41 @@ def _send_sync(cfg: dict, subject: str, content: str):
         server.sendmail(sender, [cfg.get("receiver") or sender], msg.as_string())
     finally:
         server.quit()
+
+
+async def send_serverchan(title: str, content: str) -> bool:
+    """Server酱微信推送（sct.ftqq.com）。未启用或失败时返回 False，不抛错。"""
+    cfg = await load_settings()
+    if not cfg.get("serverchan_enabled") or not cfg.get("serverchan_key"):
+        return False
+    key = cfg["serverchan_key"]
+    try:
+        async with httpx.AsyncClient(timeout=15) as c:
+            resp = await c.post(
+                f"https://sctapi.ftqq.com/{key}.send",
+                data={"title": title[:32], "desp": content[:3000]},
+            )
+            j = resp.json()
+            return j.get("code") == 0
+    except Exception:
+        return False
+
+
+async def send_all(title: str, content: str):
+    """统一通知入口：邮件 + Server酱 并行发送"""
+    results = await asyncio.gather(
+        _mail_guarded(title, content),
+        send_serverchan(title, content),
+        return_exceptions=True,
+    )
+    return {"mail": results[0] is True, "serverchan": results[1] is True}
+
+
+async def _mail_guarded(title: str, content: str) -> bool:
+    try:
+        return await send_mail(title, content)
+    except Exception:
+        return False
 
 
 async def send_mail(subject: str, content: str) -> bool:
