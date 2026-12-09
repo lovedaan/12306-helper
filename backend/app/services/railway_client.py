@@ -419,6 +419,26 @@ class RailwayClient:
             params["result_index"] = str(ri)
         return items
 
+    async def query_train_route(self, train_no: str, train_date: str) -> list[dict]:
+        """查询车次完整经停线路（官方 queryTrainInfo 接口，无需登录态）。
+
+        返回各站原始字段：station_name / arrive_time / start_time / station_no /
+        lishi / arrive_day_str / stopover_time 等。
+        """
+        j = await self._get_json(
+            "/otn/queryTrainInfo/query",
+            {
+                "leftTicketDTO.train_no": train_no,
+                "leftTicketDTO.train_date": train_date,
+                "rand_code": "",
+            },
+        )
+        data = j.get("data") or {}
+        datas = data.get("data") or []
+        if not isinstance(datas, list):
+            raise RailwayError("经停线路查询失败: 未返回站点数据")
+        return datas
+
     # ---------- 乘车人 ----------
 
     async def query_passengers(self) -> list[dict]:

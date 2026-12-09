@@ -59,10 +59,28 @@
           </div>
         </div>
 
-        <el-table :data="filteredTrains" v-loading="loading" size="large" :max-height="560" :default-sort="{ prop: 'start_time' }">
+        <div class="batch-bar" v-if="selectedRows.length">
+          已选 <b>{{ selectedRows.length }}</b> 个车次：
+          <el-tag v-for="r in selectedRows" :key="r.train_no" size="small" style="margin-right: 4px">{{ r.train_code }}</el-tag>
+          <el-button type="primary" size="small" style="margin-left: 12px" @click="batchGrab">一起抢票</el-button>
+          <el-button size="small" @click="clearSelection">清空</el-button>
+        </div>
+
+        <el-table
+          ref="tableRef"
+          :data="filteredTrains"
+          v-loading="loading"
+          size="large"
+          :max-height="560"
+          :default-sort="{ prop: 'start_time' }"
+          @selection-change="onSelectionChange"
+        >
+          <el-table-column type="selection" width="40" fixed />
           <el-table-column prop="train_code" label="车次" width="92" fixed>
             <template #default="{ row }">
-              <span>{{ row.train_code }}</span>
+              <el-tooltip content="点击查看完整经停线路" placement="top">
+                <span class="train-code-link" @click.stop="showRoute(row)">{{ row.train_code }}</span>
+              </el-tooltip>
             </template>
           </el-table-column>
           <el-table-column prop="start_time" label="出发" width="80" sortable />
@@ -145,6 +163,7 @@
     </div>
 
     <TaskDialog ref="taskDialog" :seat-labels="mergedSeatLabels" :pretrain="pretrain" />
+    <TrainRouteDialog ref="routeDialog" />
   </div>
 </template>
 
@@ -154,14 +173,19 @@ import { Sort } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { searchStations, queryTickets, queryTransfer, getSeatLabels } from '../api'
 import TaskDialog from './TaskDialog.vue'
+import TrainRouteDialog from './TrainRouteDialog.vue'
 
 const stationOptions = ref([])
+const stationNameMap = ref({})
 const seatLabels = ref({})
 const trains = ref([])
 const transfers = ref([])
 const loading = ref(false)
 const taskDialog = ref(null)
+const routeDialog = ref(null)
+const tableRef = ref(null)
 const pretrain = ref(null)
+const selectedRows = ref([])
 const onlyHasTicket = ref(false)
 const activeTab = ref('direct')
 const fromFilter = ref([])
@@ -253,6 +277,36 @@ function seatDisplay(row, key) {
   return { text: '无', cls: 'count-none' }
 }
 
+// ---- 线路弹窗 ----
+function showRoute(row) {
+  routeDialog.value.open(row)
+}
+
+// ---- 多选批量抢票 ----
+function onSelectionChange(rows) {
+  selectedRows.value = rows
+}
+
+function clearSelection() {
+  tableRef.value?.clearSelection()
+  selectedRows.value = []
+}
+
+function batchGrab() {
+  if (!selectedRows.value.length) return
+  const trainCodes = selectedRows.value.map((r) => r.train_code)
+  pretrain.value = {
+    train_codes: trainCodes,
+    train_date: form.value.train_date,
+    from_code: form.value.from_station,
+    from_name: stationNameMap.value[form.value.from_station] || form.value.from_station,
+    to_code: form.value.to_station,
+    to_name: stationNameMap.value[form.value.to_station] || form.value.to_station,
+    seats_hint: selectedRows.value[0]?.seats || {},
+  }
+  taskDialog.value.openMulti(pretrain.value)
+}
+
 // ---- 中转 ----
 function numOk(n) {
   if (n === '有') return true
@@ -277,6 +331,9 @@ function swapStations() {
 async function loadStations() {
   const r = await searchStations('', 3000)
   stationOptions.value = r.data.map((s) => ({ value: s.code, label: s.name }))
+  const map = {}
+  r.data.forEach((s) => (map[s.code] = s.name))
+  stationNameMap.value = map
 }
 
 async function doQuery() {
@@ -295,6 +352,7 @@ async function doQuery() {
       trains.value = r.data
       fromFilter.value = []
       toFilter.value = []
+      selectedRows.value = []
     } else {
       const r = await queryTransfer({
         from_station: form.value.from_station,
@@ -398,6 +456,28 @@ onMounted(async () => {
 .filter-row { margin-bottom: 14px; display: flex; flex-direction: column; gap: 8px; }
 .filter-line { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
 .filter-label { color: #909399; font-size: 13px; white-space: nowrap; }
+
+/* 多选批量条 */
+.batch-bar {
+  background: #ecf5ff;
+  border: 1px solid #d9ecff;
+  border-radius: 6px;
+  padding: 8px 14px;
+  margin-bottom: 12px;
+  font-size: 13px;
+  color: #606266;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+/* 车次点击 */
+.train-code-link {
+  font-weight: 600;
+  color: #409eff;
+  cursor: pointer;
+}
+.train-code-link:hover { text-decoration: underline; }
 
 /* 席别单元格 */
 .seat-cell { font-weight: 600; }

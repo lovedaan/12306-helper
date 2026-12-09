@@ -141,6 +141,25 @@ async function open(train) {
   loadPassengers()
 }
 
+/** 多车次模式（列表勾选多行一起抢票）：info = {train_codes, train_date, from_code, from_name, to_code, to_name, seats_hint} */
+async function openMulti(info) {
+  visible.value = true
+  passengers.value = []
+  selectedPassengers.value = []
+  candidateTrains.value = [...(info.train_codes || [])]
+  f.value.train_date = info.train_date || localToday()
+  f.value.train_codes = [...(info.train_codes || [])]
+  f.value.release_time = null
+  f.value.allow_candidate = false
+  // 席别建议：取首个车次有票的席别，否则默认二等座
+  const hint = info.seats_hint || {}
+  const available = Object.entries(hint)
+    .filter(([k, v]) => v === '有' || parseInt(v) > 0)
+    .map(([k]) => k)
+  f.value.seat_types = available.length ? available.slice(0, 3) : ['second']
+  loadPassengers()
+}
+
 async function loadPassengers() {
   loadingPassengers.value = true
   try {
@@ -192,7 +211,7 @@ async function submit() {
   }
 }
 
-defineExpose({ open })
+defineExpose({ open, openMulti })
 </script>
 
 <style scoped>

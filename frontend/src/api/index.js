@@ -41,6 +41,7 @@ export const searchStations = (keyword, limit = 30) =>
   api.get('/trains/stations/search', { params: { keyword, limit } })
 export const queryTickets = (params) => api.get('/trains/query', { params })
 export const queryTransfer = (params) => api.get('/trains/transfer', { params })
+export const getTrainRoute = (params) => api.get('/trains/route', { params })
 export const getSeatLabels = () => api.get('/trains/seats')
 
 // ---- 任务 ----
