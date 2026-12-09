@@ -15,7 +15,13 @@ api.interceptors.request.use((config) => {
 api.interceptors.response.use(
   (resp) => resp.data,
   (err) => {
-    const detail = err.response?.data?.detail || err.message
+    // FastAPI 校验错误返回数组型 detail（如缺参数），转成可读文案
+    let detail = err.response?.data?.detail ?? err.message
+    if (Array.isArray(detail)) {
+      detail = detail
+        .map((d) => `${(d.loc || []).slice(-1)[0] || '参数'}: ${d.msg}`)
+        .join('; ')
+    }
     if (err.response?.status === 401) {
       localStorage.removeItem('token')
       localStorage.removeItem('username')

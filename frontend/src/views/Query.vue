@@ -279,7 +279,8 @@ function seatDisplay(row, key) {
 
 // ---- 线路弹窗 ----
 function showRoute(row) {
-  routeDialog.value.open(row)
+  // 行数据没有 train_date（查询日期是页面级参数），必须带上页面选择的日期
+  routeDialog.value.open({ ...row, train_date: form.value.train_date })
 }
 
 // ---- 多选批量抢票 ----
