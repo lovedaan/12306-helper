@@ -12,8 +12,9 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import auth, notify, orders, tasks, trains
+from app.api import auth, ip, notify, orders, tasks, trains
 from app.core.database import init_db
+from app.services.ip_manager import ip_manager
 from app.services.login_service import login_service
 from app.tasks.scheduler import scheduler
 
@@ -21,6 +22,7 @@ from app.tasks.scheduler import scheduler
 @contextlib.asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
+    await ip_manager.start_background()  # IP 管理器：加载配置 + 后台 CDN 优选/复检
     restored = await login_service.restore_session()
     if restored:
         user = await login_service.current_user()
@@ -48,6 +50,7 @@ app.add_middleware(
 )
 
 app.include_router(auth.router, prefix="/api/v1")
+app.include_router(ip.router, prefix="/api/v1")
 app.include_router(trains.router, prefix="/api/v1")
 app.include_router(tasks.router, prefix="/api/v1")
 app.include_router(orders.router, prefix="/api/v1")

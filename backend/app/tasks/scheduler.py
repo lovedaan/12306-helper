@@ -17,6 +17,7 @@ from app.core.clock import TZ_SH, ServerClock
 from app.core.database import AsyncSessionLocal
 from app.models.models import OrderRecord, TicketTask, User
 from app.services import notify
+from app.services.ip_manager import ip_manager
 from app.services.login_service import login_service
 from app.services.order_service import buy_candidate_ticket, buy_ticket
 from app.services.query_service import (
@@ -48,6 +49,19 @@ class GrabScheduler:
         self.logs: dict[int, deque] = {}
         self.clock = ServerClock("https://kyfw.12306.cn/otn/leftTicket/init")
         self._cand_cooldown_until: dict[int, float] = {}  # task_id -> 冷却截止时间戳
+        self._query_fail: dict[int, int] = {}             # task_id -> 连续查询失败次数（退避用）
+
+    async def _refresh_pacer(self):
+        """全局查询节流：取所有运行中任务的最小间隔（FairTicket 全局起点限速思路）"""
+        try:
+            async with AsyncSessionLocal() as session:
+                tasks = (
+                    await session.execute(select(TicketTask).where(TicketTask.status == "running"))
+                ).scalars().all()
+            intervals = [max(t.query_interval or 2.0, MIN_QUERY_INTERVAL) for t in tasks] or [MIN_QUERY_INTERVAL]
+            ip_manager.pacer.set_min_interval(min(intervals))
+        except Exception:
+            pass
 
     # ---------- 日志 ----------
 
@@ -83,20 +97,24 @@ class GrabScheduler:
             await session.commit()
         self.logs.setdefault(task_id, deque(maxlen=300)).clear()
         self._cand_cooldown_until.pop(task_id, None)
+        self._query_fail[task_id] = 0
         self.log(task_id, "info", "任务已启动")
         self.jobs[task_id] = asyncio.create_task(self._run(task_id))
+        await self._refresh_pacer()
         return True
 
     async def stop_task(self, task_id: int, status: str = "stopped") -> bool:
         t = self.jobs.pop(task_id, None)
         if t and not t.done():
             t.cancel()
+        self._query_fail.pop(task_id, None)
         async with AsyncSessionLocal() as session:
             task = await session.get(TicketTask, task_id)
             if task and task.status == "running":
                 task.status = status
                 await session.commit()
         self.log(task_id, "info", "任务已停止")
+        await self._refresh_pacer()
         return True
 
     async def resume_tasks(self):
@@ -216,13 +234,15 @@ class GrabScheduler:
         # 热身窗口高频查询（开售前 1.5s ~ 开售后 10s）
         hot_end = release_ts + HOT_WINDOW_SECONDS
         self.log(task_id, "info", "进入热身窗口，高频查询中...")
+        ip_manager.pacer.set_min_interval(HOT_QUERY_INTERVAL)  # 热身窗口临时提速
         while self.clock.now_ts() < hot_end:
             found = await self._query_once(task_id, task, client, auto_submit=True)
             if found:
                 return True
-            await asyncio.sleep(HOT_QUERY_INTERVAL)
+            await ip_manager.pacer.wait()
 
         self.log(task_id, "info", "热身窗口结束，转入常态轮询")
+        await self._refresh_pacer()
         return True
 
     # ----- 轮询阶段（两种模式共用）-----
@@ -230,6 +250,7 @@ class GrabScheduler:
     async def _run_poll_phase(self, task_id: int, task: TicketTask):
         client = await self._ensure_client(task)
         interval = max(task.query_interval or 2.0, MIN_QUERY_INTERVAL)
+        ip_manager.pacer.set_min_interval(interval)
         retry_count = 0
         while True:
             async with AsyncSessionLocal() as session:
@@ -237,6 +258,7 @@ class GrabScheduler:
                 if not t or t.status != "running":
                     self.log(task_id, "info", "任务状态已变更，退出轮询")
                     return
+            await ip_manager.pacer.wait()  # 全局节流 + 随机抖动
             found = await self._query_once(task_id, task, client, auto_submit=task.auto_submit)
             if found:
                 return
@@ -245,7 +267,9 @@ class GrabScheduler:
                 self.log(task_id, "warn", f"已达最大重试次数 {task.max_retry}，任务结束")
                 await self._set_status(task_id, "failed", f"已达最大重试次数 {task.max_retry}")
                 return
-            await asyncio.sleep(interval)
+            # 查询连续失败退避（py12306 思路）：失败越多睡得越久，上限 10s
+            extra = min(self._query_fail.get(task_id, 0) * 1.0, 10.0)
+            await asyncio.sleep(interval + extra)
 
     async def _query_once(self, task_id: int, task: TicketTask, client, auto_submit: bool) -> bool:
         """单轮查询；命中有票→直接下单；无票/下单失败且开启候补→自动提交候补。
@@ -255,7 +279,9 @@ class GrabScheduler:
                 client, task.train_date, task.from_station, task.to_station,
                 purpose_codes=task.purpose_codes or "ADULT",
             )
+            self._query_fail[task_id] = 0  # 查询成功，清零退避计数
         except Exception as e:
+            self._query_fail[task_id] = self._query_fail.get(task_id, 0) + 1
             self.log(task_id, "warn", f"查询失败: {e}")
             return False
 

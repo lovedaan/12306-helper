@@ -253,6 +253,48 @@ class RailwayClient:
             pass
         self._query_url = "leftTicket/queryG"
 
+    async def _query_request(self, url_path: str, params: dict) -> dict:
+        """余票查询请求路由：代理 → CDN 直连 → 主站直连（自动兜底）。
+
+        CDN 直连：URL 用节点 IP、Host 头伪装主站域名、关闭证书校验（testerSunshine 方案）；
+        失败自动回退主站直连，并把结果上报给 IP 管理器（成功刷新延迟/失败冷却摘除）。
+        """
+        from app.services.ip_manager import ip_manager
+
+        route = ip_manager.pick_query_route()
+        headers = self._referer(settings.TICKET_REFERER)
+        start = time.perf_counter()
+
+        if route["type"] == "cdn":
+            try:
+                resp = await self.client.get(
+                    f"https://{route['ip']}{url_path}",
+                    params=params,
+                    headers={**headers, "Host": "kyfw.12306.cn"},
+                    timeout=12,
+                )
+                latency = (time.perf_counter() - start) * 1000
+                j = strip_jsonp(resp.text)
+                ip_manager.report_result(route, True, latency)
+                return j
+            except Exception:
+                ip_manager.report_result(route, False)
+                # 落回直连兜底
+        elif route["type"] == "proxy":
+            try:
+                pclient = ip_manager.proxy.get_client(route["url"])
+                resp = await pclient.get(
+                    f"{settings.BASE_URL}{url_path}", params=params, headers=headers
+                )
+                latency = (time.perf_counter() - start) * 1000
+                j = strip_jsonp(resp.text)
+                ip_manager.report_result(route, True, latency)
+                return j
+            except Exception:
+                ip_manager.report_result(route, False)
+
+        return await self._get_json(url_path, params, referer=settings.TICKET_REFERER)
+
     async def query_tickets(
         self, train_date: str, from_code: str, to_code: str, purpose_codes: str = "ADULT"
     ) -> list[list[str]]:
@@ -273,7 +315,7 @@ class RailwayClient:
                 continue
             seen.add(url)
             try:
-                j = await self._get_json(f"/otn/{url}", params=params)
+                j = await self._query_request(f"/otn/{url}", params=params)
             except Exception as e:  # 网络错误 / JSON 解析失败
                 last_err = str(e)
                 continue

@@ -61,4 +61,11 @@ export const getNotifySettings = () => api.get('/notify/settings')
 export const saveNotifySettings = (data) => api.post('/notify/settings', data)
 export const testNotify = () => api.post('/notify/test')
 
+// ---- IP 管理 ----
+export const getIpStatus = () => api.get('/ip/status')
+export const getIpSettings = () => api.get('/ip/settings')
+export const saveIpSettings = (data) => api.post('/ip/settings', data)
+export const probeCdn = () => api.post('/ip/probe')
+export const probeProxy = () => api.post('/ip/probe_proxy')
+
 export default api
