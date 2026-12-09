@@ -22,3 +22,5 @@ Thumbs.db
 # 敏感凭据，禁止提交
 token.txt
 *_gh_push*
+cred_in.txt
+push_out.txt
