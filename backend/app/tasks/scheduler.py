@@ -349,7 +349,10 @@ class GrabScheduler:
             # 冷却期内跳过候补提交（只继续轮询余票），避免高频重试触发风控
             if time.time() < self._cand_cooldown_until.get(task_id, 0):
                 return False
-            candidates = collect_candidates(trains, task.train_codes or [], task.seat_types or [])
+            candidates = collect_candidates(
+                trains, task.train_codes or [], task.seat_types or [],
+                train_date=task.train_date,
+            )
             if candidates:
                 cand_desc = ",".join(f"{c['train_code']}({c['seat_code']})" for c in candidates)
                 self.log(task_id, "info", f"无余票，发现可候补车次: {cand_desc}，提交候补订单")

@@ -6,6 +6,7 @@ from app.core.security import decode_token
 from app.models.models import User
 from app.services.login_service import login_service
 from app.services.query_service import (
+    SEAT_KEY_CODES,
     SEAT_KEY_LABELS,
     parse_interline_item,
     query_trains,
@@ -63,9 +64,28 @@ async def query_tickets(
         raise HTTPException(status_code=502, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"查询失败: {e}")
+
+    # 注入"候补已满"状态：可候补但排队已满的席别代码（列表置灰显示候补文案）
+    from app.services import candidate_state
+
+    known_codes = {c for codes in SEAT_KEY_CODES.values() for c in codes}
+    data = []
+    for t in trains:
+        d = t.to_dict()
+        if d["can_candidate"]:
+            d["full_seats"] = sorted(
+                {
+                    code
+                    for code in set(d.get("candidate_seat_codes") or "") & known_codes
+                    if candidate_state.is_full(train_date, d["train_no"], code)
+                }
+            )
+        else:
+            d["full_seats"] = []
+        data.append(d)
     return {
         "success": True,
-        "data": [t.to_dict() for t in trains],
+        "data": data,
     }
 
 

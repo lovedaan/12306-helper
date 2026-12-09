@@ -263,13 +263,17 @@ def match_seats(trains: list[TrainInfo], train_codes: list[str], seat_types: lis
 
 
 def collect_candidates(
-    trains: list[TrainInfo], train_codes: list[str], seat_types: list[str], limit: int = 20
+    trains: list[TrainInfo], train_codes: list[str], seat_types: list[str],
+    train_date: str = "", limit: int = 20,
 ) -> list[dict]:
     """收集可候补的车次+席别组合（按车次优先级排序，每车次取最高优先席别）。
 
-    返回 [{secret_str, train_no, train_code, seat_code, seat_key}, ...]
+    train_date 用于"候补已满"状态记忆（提交被拒的车次席别在有效期内跳过）。
+    返回 [{secret_str, train_no, train_code, seat_code, seat_key, train_date}, ...]
     一个候补订单最多 60 个车次组合，默认截取前 20 个。
     """
+    from app.services import candidate_state
+
     code_order = {c: i for i, c in enumerate(train_codes or [])}
     result = []
     seen: set = set()
@@ -290,6 +294,9 @@ def collect_candidates(
             if key in seen:
                 break
             seen.add(key)
+            # 候补排队已满的席别跳过（30 分钟内不再提交，由状态记忆控制）
+            if train_date and candidate_state.is_full(train_date, t.train_no, seat_code):
+                break
             result.append(
                 {
                     "secret_str": t.secret_str,
@@ -297,6 +304,7 @@ def collect_candidates(
                     "train_code": t.train_code,
                     "seat_code": seat_code,
                     "seat_key": seat_key,
+                    "train_date": train_date,
                 }
             )
             break

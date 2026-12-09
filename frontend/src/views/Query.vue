@@ -270,10 +270,14 @@ function seatDisplay(row, key) {
   }
   // 未开通的席别（'--'）永远灰色，不显示候补
   if (v === '--' || !v) return { text: '--', cls: 'count-none' }
-  // 无票：该席别代码与候补席别码串有交集 → 蓝色候补，否则灰色无
+  // 无票：该席别代码与候补席别码串有交集 → 候补；但排队已满的显示灰色候补
   const codes = row.candidate_seat_codes || ''
   const able = row.can_candidate && (SEAT_CODE_OF[key] || []).some((c) => codes.includes(c))
-  if (able) return { text: '候补', cls: 'count-candidate' }
+  if (able) {
+    const full = (row.full_seats || []).some((c) => (SEAT_CODE_OF[key] || []).includes(c))
+    if (full) return { text: '候补', cls: 'count-candidate-full' }
+    return { text: '候补', cls: 'count-candidate' }
+  }
   return { text: '无', cls: 'count-none' }
 }
 
@@ -492,6 +496,15 @@ onMounted(async () => {
   border-radius: 4px;
   padding: 1px 6px;
   font-size: 12px;
+}
+.count-candidate-full {
+  color: #c0c4cc;
+  background: #f4f4f5;
+  border: 1px solid #e9e9eb;
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-size: 12px;
+  text-decoration: line-through;
 }
 
 /* 表头不换行，保持紧凑 */

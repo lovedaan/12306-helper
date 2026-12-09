@@ -7,6 +7,7 @@ import asyncio
 from datetime import datetime
 
 from app.core.config import settings
+from app.services import candidate_state
 from app.services.railway_client import RailwayClient, RailwayError
 
 BED_LEVEL_ORDER_NUM = "0" * 30
@@ -193,6 +194,11 @@ async def buy_candidate_ticket(
             break
         except RailwayError as e:
             last_err = e
+            # 12306 返回"候补订单较多"= 该车次席别候补排队已满，记录状态供列表置灰与调度器跳过
+            if candidate_state.is_full_message(str(e)):
+                for c in cand:
+                    if c.get("train_date"):
+                        candidate_state.record_full(c["train_date"], c["train_no"], c["seat_code"])
             continue
 
     if not submitted:
