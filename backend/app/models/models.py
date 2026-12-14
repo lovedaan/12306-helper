@@ -44,11 +44,15 @@ class TicketTask(Base):
     train_date: Mapped[str] = mapped_column(String(10))         # YYYY-MM-DD
     release_time: Mapped[str | None] = mapped_column(String(19), nullable=True)  # YYYY-MM-DD HH:MM:SS
     stop_time: Mapped[str | None] = mapped_column(String(19), nullable=True)     # 截止时间 STOP_AT，到点自动停止
-    train_codes: Mapped[list] = mapped_column(JSON, default=list)   # 车次优先级 ["G101","G103"]
+    train_codes: Mapped[list] = mapped_column(JSON, default=list)   # 车次优先级 ["G101","G103"]；为空时按发车时间段匹配
     seat_types: Mapped[list] = mapped_column(JSON, default=list)    # 席别代码优先级 ["M","O"]
+    time_start: Mapped[str] = mapped_column(String(5), default="")  # 发车时间段起 HH:MM（未指定车次时生效）
+    time_end: Mapped[str] = mapped_column(String(5), default="")    # 发车时间段止 HH:MM
+    extend_destination: Mapped[bool] = mapped_column(Boolean, default=False)  # 买长乘短：直达到站无票时尝试买到更远的车站
     passengers: Mapped[list] = mapped_column(JSON, default=list)    # [{"name","id_no","id_type_code","mobile","ticket_type"}]
     auto_submit: Mapped[bool] = mapped_column(Boolean, default=True)
-    allow_candidate: Mapped[bool] = mapped_column(Boolean, default=False)  # 无票时自动转候补
+    allow_candidate: Mapped[bool] = mapped_column(Boolean, default=False)  # 无票时自动转候补（兜底）
+    candidate_delay: Mapped[int] = mapped_column(Integer, default=10)      # 无票多少分钟后才提交候补
     query_interval: Mapped[float] = mapped_column(Float, default=2.0)
     purpose_codes: Mapped[str] = mapped_column(String(16), default="ADULT")
     max_retry: Mapped[int] = mapped_column(Integer, default=0)  # 0=无限

@@ -37,6 +37,7 @@ DEFAULT_SETTINGS = {
 PROBE_PATH = "/otn/login/init"   # 探测用轻量页面（testerSunshine 同款）
 CDN_PROBE_HEADERS = {"Host": "kyfw.12306.cn"}
 DNS_DOMAINS = ("kyfw.12306.cn", "www.12306.cn")  # DNS 解析获取当前 CDN 边缘节点
+FAST_POOL_SIZE = 4  # 查询只在延迟最低的这么多节点内轮换
 
 
 def _load_settings() -> dict:
@@ -96,9 +97,17 @@ class CdnPool:
         return len(usable) >= int(self.cfg.get("cdn_ready_min", 5))
 
     def pick(self) -> str | None:
-        """随机挑一个可用且未冷却的节点"""
+        """在延迟最低的 FAST_POOL_SIZE 个节点里随机挑一个。
+
+        优先选快节点可缩短每次查询耗时；限定在少数几个节点内轮换，
+        连接池可以复用已建立的连接，请求仍分散在多个节点上。
+        """
         usable = [ip for ip in self.available if self.cooldown.get(ip, 0) < time.time()]
-        return random.choice(usable) if usable else None
+        if not usable:
+            return None
+        if len(usable) > FAST_POOL_SIZE:
+            usable = sorted(usable, key=lambda ip: self.available.get(ip, float("inf")))[:FAST_POOL_SIZE]
+        return random.choice(usable)
 
     def report_failure(self, ip: str):
         """查询失败 → 冷却 5 分钟（摘除语义）"""
@@ -257,23 +266,51 @@ class ProxyPool:
 
 
 class QueryPacer:
-    """全局查询节流：跨任务共享，任意两次查询间隔 ≥ min_interval × 随机抖动"""
+    """全局查询节流：跨任务共享，任意两次查询间隔 ≥ 基础间隔 × 随机抖动。
+
+    - 基础间隔取所有运行中任务的最小查询间隔（由调度器设置）。
+    - 关键窗口（准点抢票开售前后）由调度器临时切到 hot_interval，
+      期间普通查询主动让路，不再占用查询机会；窗口结束后自动恢复基础间隔。
+    - 用锁预约时间片：多个任务同时等待时依次排到前后相邻的时间片，不会同时发出。
+    """
 
     def __init__(self, interval: float = 1.0):
         self.min_interval = interval
+        self.hot_interval: float | None = None
         self._last = 0.0
+        self._lock: asyncio.Lock | None = None
 
     def set_min_interval(self, interval: float):
         if interval and interval > 0:
             self.min_interval = max(interval, 0.2)
 
-    async def wait(self):
-        jitter = self.min_interval * random.uniform(0.8, 1.2)
-        target = self._last + jitter
-        now = time.monotonic()
-        if now < target:
-            await asyncio.sleep(target - now)
-        self._last = time.monotonic()
+    def set_hot(self, interval: float):
+        """进入关键窗口：临时使用更短的间隔"""
+        self.hot_interval = max(float(interval), 0.2)
+
+    def clear_hot(self):
+        """退出关键窗口：恢复基础间隔"""
+        self.hot_interval = None
+
+    @property
+    def hot(self) -> bool:
+        return self.hot_interval is not None
+
+    async def wait(self, urgent: bool = False):
+        """等待属于自己的查询时间片。urgent=True 用于关键窗口内的高频查询。"""
+        while not urgent and self.hot:
+            await asyncio.sleep(0.2)
+        base = self.hot_interval if self.hot else self.min_interval
+        jitter = base * random.uniform(0.8, 1.2)
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        async with self._lock:
+            now = time.monotonic()
+            delay = self._last + jitter - now
+            # 预约时间片：后到的等待者会排到本次之后
+            self._last = now + delay if delay > 0 else now
+        if delay > 0:
+            await asyncio.sleep(delay)
 
 
 class IpManager:
@@ -358,7 +395,7 @@ class IpManager:
                 "items": [{"url": p, "latency": st.get("latency"), "fail": st["fail"]}
                           for p, st in self.proxy.proxies.items()],
             },
-            "pacer": {"min_interval": self.pacer.min_interval},
+            "pacer": {"min_interval": self.pacer.min_interval, "hot": self.pacer.hot},
         }
 
     def available_sorted(self) -> list[str]:

@@ -23,10 +23,26 @@
         <div class="hint">到达截止时间后任务自动停止并通知（防止无限轮询）；12306 夜间维护时段（23:00-06:30）会自动暂停</div>
       </el-form-item>
 
-      <el-form-item label="车次">
+      <el-form-item label="选车方式">
+        <el-radio-group v-model="trainMode">
+          <el-radio-button value="codes">指定车次</el-radio-button>
+          <el-radio-button value="window">按发车时间段</el-radio-button>
+        </el-radio-group>
+      </el-form-item>
+
+      <el-form-item v-if="trainMode === 'codes'" label="车次">
         <el-select v-model="f.train_codes" multiple filterable allow-create placeholder="输入或从查询页带入车次，可多选（顺序=优先级）" style="width: 100%">
           <el-option v-for="t in candidateTrains" :key="t" :label="t" :value="t" />
         </el-select>
+      </el-form-item>
+
+      <el-form-item v-else label="发车时间">
+        <div class="inline-fields">
+          <el-time-select v-model="f.time_start" start="00:00" step="00:30" end="23:30" placeholder="最早发车" style="width: 46%" />
+          <span class="sep">至</span>
+          <el-time-select v-model="f.time_end" start="00:30" step="00:30" end="23:59" placeholder="最晚发车" style="width: 46%" />
+        </div>
+        <div class="hint">不指定车次：该时间段内发车的任意车次，有票即抢（按发车时间从早到晚尝试）</div>
       </el-form-item>
 
       <el-form-item label="席别优先">
@@ -45,14 +61,31 @@
       </el-form-item>
 
       <el-form-item label="自动候补">
-        <el-switch v-model="f.allow_candidate" active-text="无票时自动提交候补订单" />
-        <div class="hint" style="margin-left: 12px">开启后：命中余票优先直接下单；无票或下单失败自动将多个车次合并提交候补，12306 有票后自动兑现。需账号已完成人证核验并激活铁路畅行会员</div>
+        <el-switch v-model="f.allow_candidate" active-text="无票时自动提交候补订单（兜底）" />
+        <div class="hint" style="margin-left: 12px">
+          开启后：命中余票优先直接下单；开售前后的关键时段不提交候补；无票持续达到下方时长后，才把多个车次合并提交候补。
+          候补提交成功后任务继续刷直接购票，刷到票后请在 12306 处理不再需要的候补单。需账号已完成人证核验并激活铁路畅行会员
+        </div>
+      </el-form-item>
+
+      <el-form-item v-if="f.allow_candidate" label="候补等待">
+        <el-input-number v-model="f.candidate_delay" :min="0" :max="1440" :step="5" style="width: 180px" />
+        <span class="unit">分钟</span>
+        <div class="hint">无票持续达到该时长后才提交候补。准点抢票从开售时刻起算，轮询刷票从首次无票起算；填 0 表示发现可候补车次立即提交</div>
+      </el-form-item>
+
+      <el-form-item label="买长乘短">
+        <el-switch v-model="f.extend_destination" active-text="直达到站无票时，尝试买到更远的车站" />
+        <div class="hint" style="margin-left: 12px">
+          12306 按区间分配票额，买到同车次更远的到站可能有票，你仍在原到站下车（票价更高，每 3 轮查询额外查一次）
+        </div>
       </el-form-item>
 
       <el-row :gutter="12">
         <el-col :span="12">
           <el-form-item v-if="f.mode === 'poll'" label="查询间隔">
             <el-input-number v-model="f.query_interval" :min="1" :max="60" :step="0.5" style="width: 100%" />
+            <div class="hint">两次查询的实际间隔（秒）。多个任务同时运行时共用查询机会</div>
           </el-form-item>
           <el-form-item v-else label="自动提交">
             <el-switch v-model="f.auto_submit" active-text="自动下单" />
@@ -99,11 +132,18 @@ const passengers = ref([])
 const loadingPassengers = ref(false)
 const selectedPassengers = ref([])
 const candidateTrains = ref([])
+// 选车方式：codes=指定车次；window=按发车时间段（不指定车次）
+const trainMode = ref('codes')
 
-const f = ref({
-  train_date: '', mode: 'poll', release_time: null, stop_time: null, train_codes: [], seat_types: ['second'],
-  auto_submit: true, allow_candidate: false, query_interval: 2, max_retry: 0,
-})
+function emptyForm() {
+  return {
+    train_date: '', mode: 'poll', release_time: null, stop_time: null, train_codes: [], seat_types: ['second'],
+    time_start: '', time_end: '', extend_destination: false,
+    auto_submit: true, allow_candidate: false, candidate_delay: 10, query_interval: 4, max_retry: 0,
+  }
+}
+
+const f = ref(emptyForm())
 
 function localToday() {
   const d = new Date()
@@ -121,13 +161,16 @@ async function open(train) {
   passengers.value = []
   selectedPassengers.value = []
   candidateTrains.value = []
+  trainMode.value = 'codes'
+  // 每次打开都从空白表单开始，避免带入上一次任务的设置
+  const mode = f.value.mode
+  f.value = { ...emptyForm(), mode }
   // 优先用页面查询带入的日期（pretrain），否则用本地"今天"（避免 toISOString 的 UTC 偏移）
   f.value.train_date = train?.train_date || localToday()
   if (train) {
     f.value.train_codes = [train.train_code]
     candidateTrains.value = [train.train_code]
   }
-  f.value.release_time = null
   // 依次建议席别：根据查询结果里有票的席别
   if (train?.seats) {
     const available = Object.entries(train.seats).filter(([k, v]) => v === '有' || (parseInt(v) > 0)).map(([k]) => k)
@@ -151,10 +194,12 @@ async function openMulti(info) {
   visible.value = true
   passengers.value = []
   selectedPassengers.value = []
+  trainMode.value = 'codes'
+  const mode = f.value.mode
+  f.value = { ...emptyForm(), mode }
   candidateTrains.value = [...(info.train_codes || [])]
   f.value.train_date = info.train_date || localToday()
   f.value.train_codes = [...(info.train_codes || [])]
-  f.value.release_time = null
   f.value.allow_candidate = false
   // 席别建议：取首个车次有票的席别，否则默认二等座
   const hint = info.seats_hint || {}
@@ -178,7 +223,11 @@ async function loadPassengers() {
 }
 
 async function submit() {
-  if (!f.value.train_codes.length) return ElMessage.warning('请至少选择一个车次')
+  if (trainMode.value === 'codes' && !f.value.train_codes.length) return ElMessage.warning('请至少选择一个车次')
+  if (trainMode.value === 'window') {
+    if (!f.value.time_start || !f.value.time_end) return ElMessage.warning('请填写发车时间段的起止时间')
+    if (f.value.time_start === f.value.time_end) return ElMessage.warning('发车时间段的起止时间不能相同')
+  }
   if (!f.value.seat_types.length) return ElMessage.warning('请至少选择一个席别')
   if (!selectedPassengers.value.length) return ElMessage.warning('请至少选择一个乘车人')
   if (f.value.mode === 'at_release' && !f.value.release_time) return ElMessage.warning('请填写开售时间')
@@ -197,7 +246,11 @@ async function submit() {
       train_date: f.value.train_date,
       release_time: f.value.release_time,
       stop_time: f.value.stop_time,
-      train_codes: f.value.train_codes,
+      // 按发车时间段选车时不传车次，由后端匹配时间段内的任意车次
+      train_codes: trainMode.value === 'codes' ? f.value.train_codes.map((c) => String(c).trim().toUpperCase()) : [],
+      time_start: trainMode.value === 'window' ? f.value.time_start : '',
+      time_end: trainMode.value === 'window' ? f.value.time_end : '',
+      extend_destination: f.value.extend_destination,
       seat_types: f.value.seat_types,
       passengers: chosen.map((p) => ({
         name: p.name, id_no: p.id_no, id_type_code: p.id_type_code,
@@ -205,6 +258,7 @@ async function submit() {
       })),
       auto_submit: f.value.auto_submit,
       allow_candidate: f.value.allow_candidate,
+      candidate_delay: f.value.candidate_delay,
       query_interval: f.value.query_interval,
       max_retry: f.value.max_retry,
     })
@@ -222,4 +276,7 @@ defineExpose({ open, openMulti })
 
 <style scoped>
 .hint { color: #c0c4cc; font-size: 12px; line-height: 1.4; margin-top: 4px; }
+.inline-fields { display: flex; align-items: center; width: 100%; }
+.inline-fields .sep { margin: 0 8px; color: #909399; }
+.unit { margin-left: 8px; color: #606266; }
 </style>

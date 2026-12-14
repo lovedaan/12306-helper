@@ -93,9 +93,12 @@ class RailwayClient:
         resp = await self.client.post(settings.BASE_URL + path, data=data, headers=headers)
         return strip_jsonp(resp.text)
 
-    async def _get_json(self, path: str, params: dict | None = None, referer: str | None = None) -> dict:
+    async def _get_json(
+        self, path: str, params: dict | None = None, referer: str | None = None,
+        timeout: float | None = None,
+    ) -> dict:
         resp = await self.client.get(
-            settings.BASE_URL + path, params=params, headers=self._referer(referer)
+            settings.BASE_URL + path, params=params, headers=self._referer(referer), timeout=timeout
         )
         return strip_jsonp(resp.text)
 
@@ -253,14 +256,22 @@ class RailwayClient:
             pass
         self._query_url = "leftTicket/queryG"
 
-    async def _query_request(self, url_path: str, params: dict) -> dict:
+    async def prepare_query(self) -> str:
+        """提前探测余票查询路径（准点抢票在开售前调用，避免第一次查询多一次页面请求）"""
+        if not self._query_url:
+            await self._detect_query_url()
+        return self._query_url
+
+    async def _query_request(self, url_path: str, params: dict, timeout: float | None = None) -> dict:
         """余票查询请求路由：代理 → CDN 直连 → 主站直连（自动兜底）。
 
         CDN 直连：URL 用节点 IP、Host 头伪装主站域名、关闭证书校验（testerSunshine 方案）；
         失败自动回退主站直连，并把结果上报给 IP 管理器（成功刷新延迟/失败冷却摘除）。
+        timeout 为 None 时用默认的 12 秒；准点抢票的关键窗口传较短超时，避免单个请求卡住。
         """
         from app.services.ip_manager import ip_manager
 
+        timeout = timeout or 12
         route = ip_manager.pick_query_route()
         headers = self._referer(settings.TICKET_REFERER)
         start = time.perf_counter()
@@ -271,7 +282,7 @@ class RailwayClient:
                     f"https://{route['ip']}{url_path}",
                     params=params,
                     headers={**headers, "Host": "kyfw.12306.cn"},
-                    timeout=12,
+                    timeout=timeout,
                 )
                 latency = (time.perf_counter() - start) * 1000
                 j = strip_jsonp(resp.text)
@@ -284,7 +295,7 @@ class RailwayClient:
             try:
                 pclient = ip_manager.proxy.get_client(route["url"])
                 resp = await pclient.get(
-                    f"{settings.BASE_URL}{url_path}", params=params, headers=headers
+                    f"{settings.BASE_URL}{url_path}", params=params, headers=headers, timeout=timeout
                 )
                 latency = (time.perf_counter() - start) * 1000
                 j = strip_jsonp(resp.text)
@@ -293,10 +304,11 @@ class RailwayClient:
             except Exception:
                 ip_manager.report_result(route, False)
 
-        return await self._get_json(url_path, params, referer=settings.TICKET_REFERER)
+        return await self._get_json(url_path, params, referer=settings.TICKET_REFERER, timeout=timeout)
 
     async def query_tickets(
-        self, train_date: str, from_code: str, to_code: str, purpose_codes: str = "ADULT"
+        self, train_date: str, from_code: str, to_code: str, purpose_codes: str = "ADULT",
+        timeout: float | None = None,
     ) -> list[list[str]]:
         """余票查询，返回 data.result 原始行（'|' 分隔字段数组）"""
         if not self._query_url:
@@ -308,6 +320,9 @@ class RailwayClient:
             "purpose_codes": purpose_codes,
         }
         candidates = [self._query_url, "leftTicket/queryG", "leftTicket/queryA", "leftTicket/queryZ"]
+        if timeout is not None and timeout <= 3:
+            # 关键窗口内只试主路径，不在备用路径上连续超时而耗尽窗口
+            candidates = candidates[:1]
         seen: set[str] = set()
         last_err = ""
         for url in candidates:
@@ -315,7 +330,7 @@ class RailwayClient:
                 continue
             seen.add(url)
             try:
-                j = await self._query_request(f"/otn/{url}", params=params)
+                j = await self._query_request(f"/otn/{url}", params=params, timeout=timeout)
             except Exception as e:  # 网络错误 / JSON 解析失败
                 last_err = str(e)
                 continue

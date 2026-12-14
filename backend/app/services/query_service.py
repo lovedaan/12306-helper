@@ -205,11 +205,12 @@ async def query_trains(
     purpose_codes: str = "ADULT",
     only_can_buy: bool = False,
     only_has_ticket: bool = False,
+    timeout: float | None = None,
 ) -> list[TrainInfo]:
-    """查询并解析余票列表"""
+    """查询并解析余票列表（timeout 为 None 时使用默认超时）"""
     from_code = client.resolve_station_code(from_station)
     to_code = client.resolve_station_code(to_station)
-    rows = await client.query_tickets(train_date, from_code, to_code, purpose_codes)
+    rows = await client.query_tickets(train_date, from_code, to_code, purpose_codes, timeout=timeout)
     trains: list[TrainInfo] = []
     for row in rows:
         try:
@@ -240,16 +241,34 @@ async def query_trains(
     return trains
 
 
-def match_seats(trains: list[TrainInfo], train_codes: list[str], seat_types: list[str]) -> list[tuple]:
+def in_time_window(start_time: str, time_start: str, time_end: str) -> bool:
+    """发车时刻是否落在 [time_start, time_end]（HH:MM，闭区间；支持跨午夜的区间）"""
+    start_time = start_time or ""
+    if not time_start or not time_end:
+        return True
+    if time_start <= time_end:
+        return time_start <= start_time <= time_end
+    return start_time >= time_start or start_time <= time_end
+
+
+def match_seats(
+    trains: list[TrainInfo], train_codes: list[str], seat_types: list[str],
+    time_start: str = "", time_end: str = "",
+) -> list[tuple]:
     """按车次优先级 × 席别优先级匹配有票组合。
 
+    未指定车次但指定了发车时间段（HH:MM）时，匹配该时间段内发车的所有车次，
+    按发车时间从早到晚排序。
     返回 [(train, seat_key, count_str), ...] 按优先级排序
     """
     code_order = {c: i for i, c in enumerate(train_codes or [])}
     seat_order = {s: i for i, s in enumerate(seat_types or [])}
+    use_window = not train_codes and bool(time_start and time_end)
     matched = []
     for t in trains:
         if train_codes and t.train_code not in code_order:
+            continue
+        if use_window and not in_time_window(t.start_time, time_start, time_end):
             continue
         for seat_key, count in t.seats.items():
             if seat_types and seat_key not in seat_order:
@@ -258,17 +277,24 @@ def match_seats(trains: list[TrainInfo], train_codes: list[str], seat_types: lis
                 continue
             if has_ticket(count):
                 matched.append((t, seat_key, count))
-    matched.sort(key=lambda x: (code_order.get(x[0].train_code, 999), seat_order.get(x[1], 999)))
+    matched.sort(
+        key=lambda x: (
+            code_order.get(x[0].train_code, 999),
+            x[0].start_time if use_window else "",
+            seat_order.get(x[1], 999),
+        )
+    )
     return matched
 
 
 def collect_candidates(
     trains: list[TrainInfo], train_codes: list[str], seat_types: list[str],
-    train_date: str = "", limit: int = 20,
+    train_date: str = "", limit: int = 20, time_start: str = "", time_end: str = "",
 ) -> list[dict]:
     """收集可候补的车次+席别组合（按车次优先级排序，每车次取最高优先席别）。
 
     train_date 用于"候补已满"状态记忆（提交被拒的车次席别在有效期内跳过）。
+    未指定车次但指定了发车时间段时，只收集该时间段内发车的车次。
     返回 [{secret_str, train_no, train_code, seat_code, seat_key, train_date}, ...]
     一个候补订单最多 60 个车次组合，默认截取前 20 个。
     """
@@ -279,6 +305,8 @@ def collect_candidates(
     seen: set = set()
     for t in trains:
         if train_codes and t.train_code not in code_order:
+            continue
+        if not train_codes and not in_time_window(t.start_time, time_start, time_end):
             continue
         if not t.can_candidate or not t.candidate_seat_codes:
             continue
@@ -305,8 +333,9 @@ def collect_candidates(
                     "seat_code": seat_code,
                     "seat_key": seat_key,
                     "train_date": train_date,
+                    "start_time": t.start_time,
                 }
             )
             break
-    result.sort(key=lambda c: code_order.get(c["train_code"], 999))
+    result.sort(key=lambda c: (code_order.get(c["train_code"], 999), c.get("start_time", "")))
     return result[:limit]

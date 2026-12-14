@@ -9,15 +9,25 @@
       <el-table :data="tasks" size="large" style="margin-top: 16px" v-loading="loading">
         <el-table-column prop="name" label="任务" min-width="200" show-overflow-tooltip />
         <el-table-column prop="train_date" label="日期" width="100" />
-        <el-table-column label="车次" width="140">
-          <template #default="{ row }"><el-tag v-for="c in row.train_codes" :key="c" size="small" style="margin-right:4px">{{ c }}</el-tag></template>
+        <el-table-column label="车次" width="170" show-overflow-tooltip>
+          <template #default="{ row }">
+            <template v-if="row.train_codes && row.train_codes.length">
+              <el-tag v-for="c in row.train_codes" :key="c" size="small" style="margin-right:4px">{{ c }}</el-tag>
+            </template>
+            <el-tag v-else size="small" type="info">{{ row.time_start }}-{{ row.time_end }} 发车</el-tag>
+          </template>
         </el-table-column>
-        <el-table-column label="模式" width="140">
+        <el-table-column label="模式" width="190">
           <template #default="{ row }">
             <el-tag :type="row.mode === 'at_release' ? 'warning' : 'info'" size="small">
               {{ row.mode === 'at_release' ? '准点抢票' : '轮询刷票' }}
             </el-tag>
-            <el-tag v-if="row.allow_candidate" size="small" type="warning" style="margin-left: 4px">+候补</el-tag>
+            <el-tooltip v-if="row.allow_candidate" :content="`无票 ${row.candidate_delay} 分钟后提交候补`" placement="top">
+              <el-tag size="small" type="warning" style="margin-left: 4px">+候补</el-tag>
+            </el-tooltip>
+            <el-tooltip v-if="row.extend_destination" content="直达到站无票时尝试买到更远的车站" placement="top">
+              <el-tag size="small" style="margin-left: 4px">买长</el-tag>
+            </el-tooltip>
           </template>
         </el-table-column>
         <el-table-column label="状态" width="120">

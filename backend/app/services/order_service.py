@@ -13,6 +13,34 @@ from app.services.railway_client import RailwayClient, RailwayError
 BED_LEVEL_ORDER_NUM = "0" * 30
 
 
+class OrderError(RailwayError):
+    """下单失败（带分类，供调度器决定黑屋时长或暂停任务）。
+
+    kind:
+      login          登录失效 → 暂停任务
+      ticket_gone    余票不足等瞬时失败 → 短暂黑屋后重试
+      queue_busy     排队拥挤/系统繁忙 → 短暂黑屋后重试
+      queued_unknown 确认订单已发出但结果未知 → 暂停任务，人工核对订单
+      other          其他失败 → 按原策略黑屋 10 分钟
+    """
+
+    def __init__(self, msg: str, kind: str = "other"):
+        super().__init__(msg)
+        self.kind = kind
+
+
+def classify_order_error(msg: str) -> str:
+    """根据 12306 返回的错误文案判断失败类型"""
+    m = msg or ""
+    if "登录" in m and ("失效" in m or "过期" in m or "未登录" in m):
+        return "login"
+    if any(k in m for k in ("余票不足", "没有足够的车票", "车票已售完", "已售罄")):
+        return "ticket_gone"
+    if any(k in m for k in ("排队人数", "系统繁忙", "繁忙", "稍后重试", "请稍后")):
+        return "queue_busy"
+    return "other"
+
+
 def to_js_date(date_str: str) -> str:
     """12306 getQueueCount 需要 JS Date 格式：Mon Jan 01 2026 00:00:00 GMT+0800 (中国标准时间)"""
     d = datetime.strptime(date_str, "%Y-%m-%d")
@@ -61,88 +89,128 @@ async def buy_ticket(
     seat_type: str,
     passengers: list[dict],
     on_progress=None,
+    enc_map: dict[str, dict] | None = None,
 ) -> dict:
-    """执行完整下单流程，成功返回 {order_id}。
+    """执行完整下单流程，成功返回 {order_id, enc_map}。
 
     on_progress(step, message) 回调用于日志。
+    enc_map 为调度器开售前预取的乘车人信息缓存（{证件号: 乘车人信息}）；
+    传入且包含全部乘车人时可省去一次"查询乘车人"请求。失败统一抛出 OrderError。
     """
     step = on_progress or (lambda s, m: None)
 
-    # 1. 查询乘车人拿 allEncStr
-    step("passengers", "获取乘车人信息")
-    passengers_12306 = await client.query_passengers()
-    enc_map = {p["id_no"]: p for p in passengers_12306}
+    # 1. 乘车人信息拿 allEncStr：优先用预取缓存，缺失或不含任务乘车人时才重新查询
+    try:
+        if enc_map is None or any(p["id_no"] not in enc_map for p in passengers):
+            step("passengers", "获取乘车人信息")
+            passengers_12306 = await client.query_passengers()
+            enc_map = {p["id_no"]: p for p in passengers_12306}
 
-    # 2. 提交订单
-    step("submit", f"提交订单 {train_code}")
-    await client.submit_order_request(secret_str, train_date, from_name, to_name)
+        # 2. 构建乘车人串并校验（放在提交订单之前：乘车人不匹配时不会产生任何订单请求）
+        passenger_ticket_str, old_passenger_str = build_passenger_strs(seat_type, passengers, enc_map)
+    except RailwayError as e:
+        raise OrderError(str(e), classify_order_error(str(e))) from e
+    except Exception as e:
+        raise OrderError(f"获取乘车人信息失败: {e}", "other") from e
 
-    # 3. initDc 提取令牌
-    step("init", "初始化订单页面")
-    init = await client.init_dc()
-    token = init["token"]
-    info = init["info"]
-    train_location = info.get("train_location") or location_code
-    key_check_is_change = info.get("key_check_isChange", "")
-    left_ticket_str = info.get("leftTicketStr", "") or left_ticket
-    tour_flag = info.get("tour_flag") or "dc"
+    try:
+        # 3. 提交订单
+        step("submit", f"提交订单 {train_code}")
+        await client.submit_order_request(secret_str, train_date, from_name, to_name)
 
-    # 4. 构建乘车人串并校验
-    passenger_ticket_str, old_passenger_str = build_passenger_strs(seat_type, passengers, enc_map)
-    step("check", "校验订单信息")
-    await client.check_order_info(token, passenger_ticket_str, old_passenger_str, tour_flag)
+        # 4. initDc 提取令牌
+        step("init", "初始化订单页面")
+        init = await client.init_dc()
+        token = init["token"]
+        info = init["info"]
+        train_location = info.get("train_location") or location_code
+        key_check_is_change = info.get("key_check_isChange", "")
+        left_ticket_str = info.get("leftTicketStr", "") or left_ticket
+        tour_flag = info.get("tour_flag") or "dc"
 
-    # 5. 排队信息（失败不阻断）
-    step("queue", "查询排队情况")
-    await client.get_queue_count(
-        token=token,
-        train_date_js=to_js_date(train_date),
-        train_no=train_no,
-        station_train_code=train_code,
-        seat_type=seat_type,
-        from_code=from_code,
-        to_code=to_code,
-        left_ticket=left_ticket,
-        train_location=train_location,
-    )
+        step("check", "校验订单信息")
+        await client.check_order_info(token, passenger_ticket_str, old_passenger_str, tour_flag)
 
-    # 6. 确认下单（不可逆）
+        # 5. 排队信息（失败不阻断）
+        step("queue", "查询排队情况")
+        await client.get_queue_count(
+            token=token,
+            train_date_js=to_js_date(train_date),
+            train_no=train_no,
+            station_train_code=train_code,
+            seat_type=seat_type,
+            from_code=from_code,
+            to_code=to_code,
+            left_ticket=left_ticket,
+            train_location=train_location,
+        )
+    except RailwayError as e:
+        # 以上任一步失败时，确认订单尚未发出，没有产生待支付订单
+        raise OrderError(str(e), classify_order_error(str(e))) from e
+    except Exception as e:
+        raise OrderError(f"下单请求失败: {e}", "other") from e
+
+    # 6. 确认下单（不可逆）。发出之后任何结果未知的情况都不能盲目重试
     step("confirm", "提交确认订单")
-    await client.confirm_single_for_queue(
-        token=token,
-        passenger_ticket_str=passenger_ticket_str,
-        old_passenger_str=old_passenger_str,
-        key_check_is_change=key_check_is_change,
-        left_ticket_str=left_ticket_str,
-        train_location=train_location,
-    )
+    try:
+        await client.confirm_single_for_queue(
+            token=token,
+            passenger_ticket_str=passenger_ticket_str,
+            old_passenger_str=old_passenger_str,
+            key_check_is_change=key_check_is_change,
+            left_ticket_str=left_ticket_str,
+            train_location=train_location,
+        )
+    except RailwayError as e:
+        # 12306 明确拒绝了确认（服务端有明确结论），按文案分类
+        raise OrderError(str(e), classify_order_error(str(e))) from e
+    except Exception as e:
+        raise OrderError(
+            f"确认订单已发出但未收到结果（{e}），请先到 12306 核对订单，避免重复下单", "queued_unknown"
+        ) from e
 
-    # 7. 轮询出票结果（最长 60s）
+    # 7. 轮询出票结果（最长 60s）；单次查询异常不中断，继续等到超时
     step("wait", "等待出票")
     order_id = ""
+    last_err = ""
     for _ in range(60):
         await asyncio.sleep(1)
-        r = await client.query_order_wait_time(token)
+        try:
+            r = await client.query_order_wait_time(token)
+        except RailwayError as e:
+            # 12306 明确返回出票失败（排队已结束未出票），属于已知结果
+            raise OrderError(str(e), "queue_busy") from e
+        except Exception as e:
+            last_err = str(e)
+            continue
         if r.get("success"):
             order_id = r["order_id"]
             break
     if not order_id:
-        raise RailwayError("出票等待超时（60s），请到 12306 检查订单，避免重复下单")
+        raise OrderError(
+            f"出票结果未知（60s 内未出票{f'，最后一次查询异常: {last_err}' if last_err else ''}），"
+            f"请先到 12306 核对订单，避免重复下单",
+            "queued_unknown",
+        )
 
     step("done", f"出票成功，订单号 {order_id}")
     await client.result_order_for_dc_queue(order_id)
-    return {"order_id": order_id}
+    return {"order_id": order_id, "enc_map": enc_map}
 
 
-async def build_candidate_passenger_info(client: RailwayClient, passengers: list[dict]) -> str:
+async def build_candidate_passenger_info(
+    client: RailwayClient, passengers: list[dict], enc_map: dict[str, dict] | None = None
+) -> str:
     """构建新版候补 passengerInfo。
 
     格式按官网 lineUp_toPay 页 JS 还原（a() 函数），每人：
       {passenger_type}#{name}#{id_type_code}#{id_no}#{allEncStr}#{isOld60}
     多人以 ";" 连接且末尾补 ";"。id_no 为 12306 返回的脱敏格式，直接透传。
+    enc_map 为预取的乘车人缓存；不含全部乘车人时重新查询。
     """
-    passengers_12306 = await client.query_passengers()
-    enc_map = {p["id_no"]: p for p in passengers_12306}
+    if enc_map is None or any(p["id_no"] not in enc_map for p in passengers):
+        passengers_12306 = await client.query_passengers()
+        enc_map = {p["id_no"]: p for p in passengers_12306}
     parts = []
     for p in passengers:
         info = enc_map.get(p["id_no"])
@@ -162,6 +230,7 @@ async def buy_candidate_ticket(
     candidates: list[dict],
     passengers: list[dict],
     on_progress=None,
+    enc_map: dict[str, dict] | None = None,
 ) -> dict:
     """执行完整候补下单流程（顺序与官网确认页一致）。
 
@@ -173,7 +242,7 @@ async def buy_candidate_ticket(
     step = on_progress or (lambda s, m: None)
 
     step("passengers", "获取乘车人信息")
-    passenger_info = await build_candidate_passenger_info(client, passengers)
+    passenger_info = await build_candidate_passenger_info(client, passengers, enc_map)
 
     attempt_lists = [candidates]
     if len(candidates) > 1:

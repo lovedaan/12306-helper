@@ -1,9 +1,13 @@
 """SQLite 异步数据库"""
+import json
 import os
+from datetime import datetime
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
 from sqlalchemy.orm import DeclarativeBase
 
 from .config import settings
+
+INTERVAL_FIX_KEY = "interval_fix_v2"  # 标记"查询间隔翻倍修正"已执行
 
 
 class Base(DeclarativeBase):
@@ -27,12 +31,27 @@ async def init_db():
         migrations = [
             "ALTER TABLE ticket_tasks ADD COLUMN allow_candidate BOOLEAN DEFAULT 0",
             "ALTER TABLE ticket_tasks ADD COLUMN stop_time VARCHAR(19)",
+            "ALTER TABLE ticket_tasks ADD COLUMN candidate_delay INTEGER DEFAULT 10",
+            "ALTER TABLE ticket_tasks ADD COLUMN time_start VARCHAR(5) DEFAULT ''",
+            "ALTER TABLE ticket_tasks ADD COLUMN time_end VARCHAR(5) DEFAULT ''",
+            "ALTER TABLE ticket_tasks ADD COLUMN extend_destination BOOLEAN DEFAULT 0",
         ]
         for stmt in migrations:
             try:
                 await conn.execute(text(stmt))
             except Exception:
                 pass
+        # 一次性修正：旧版轮询在全局节流之后又额外睡眠一个间隔，实际查询间隔是设定值的两倍。
+        # 新版去掉了多余的等待，为保持升级前已有任务的真实查询频率不变，把它们的间隔设置翻倍。
+        done = (
+            await conn.execute(text("SELECT value FROM system_configs WHERE key = :k"), {"k": INTERVAL_FIX_KEY})
+        ).first()
+        if done is None:
+            await conn.execute(text("UPDATE ticket_tasks SET query_interval = query_interval * 2"))
+            await conn.execute(
+                text("INSERT INTO system_configs (key, value, updated_at) VALUES (:k, :v, :now)"),
+                {"k": INTERVAL_FIX_KEY, "v": json.dumps("done"), "now": datetime.now()},
+            )
 
 
 async def get_db() -> AsyncSession:
