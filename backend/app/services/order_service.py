@@ -1,9 +1,10 @@
 """下单服务：完整 7 步下单链。
 
 submitOrderRequest → initDc → checkOrderInfo → getQueueCount → confirmSingleForQueue
-→ queryOrderWaitTime 轮询出票 → resultOrderForDcQueue
+→ queryOrderWaitTime 快速轮询出票；拿到 orderId 即视为成功，不再请求订单详情
 """
 import asyncio
+import time
 from datetime import datetime
 
 from app.core.config import settings
@@ -11,6 +12,14 @@ from app.services import candidate_state
 from app.services.railway_client import RailwayClient, RailwayError
 
 BED_LEVEL_ORDER_NUM = "0" * 30
+
+# 确认订单后的出票结果轮询：确认后立即查询，前 5 秒 0.25s，之后 0.5s；
+# 20 次快速查询 + 110 次常规查询约 60 秒，另有次数上限和单调时钟总超时双保护。
+WAIT_FAST_REQUESTS = 20
+WAIT_FAST_INTERVAL = 0.25
+WAIT_NORMAL_INTERVAL = 0.5
+WAIT_MAX_REQUESTS = 130
+WAIT_TIMEOUT_SECONDS = 60.0
 
 
 class OrderError(RailwayError):
@@ -169,12 +178,14 @@ async def buy_ticket(
             f"确认订单已发出但未收到结果（{e}），请先到 12306 核对订单，避免重复下单", "queued_unknown"
         ) from e
 
-    # 7. 轮询出票结果（最长 60s）；单次查询异常不中断，继续等到超时
+    # 7. 轮询出票结果。确认后立即查一次，不再先睡 1 秒；前 5 秒 0.25s，之后 0.5s。
+    #    多数等待是 12306 服务端排队时间，这里只缩短"已经出票但程序还没查到"的延迟。
     step("wait", "等待出票")
     order_id = ""
     last_err = ""
-    for _ in range(60):
-        await asyncio.sleep(1)
+    started = time.monotonic()
+    deadline = started + WAIT_TIMEOUT_SECONDS
+    for attempt in range(WAIT_MAX_REQUESTS):
         try:
             r = await client.query_order_wait_time(token)
         except RailwayError as e:
@@ -182,19 +193,26 @@ async def buy_ticket(
             raise OrderError(str(e), "queue_busy") from e
         except Exception as e:
             last_err = str(e)
-            continue
-        if r.get("success"):
-            order_id = r["order_id"]
+        else:
+            if r.get("success"):
+                order_id = r["order_id"]
+                break
+        if time.monotonic() >= deadline:
             break
+        # 前 20 次约 5 秒用高频，之后降低频率，避免无谓请求
+        interval = WAIT_FAST_INTERVAL if attempt < WAIT_FAST_REQUESTS else WAIT_NORMAL_INTERVAL
+        await asyncio.sleep(interval)
     if not order_id:
+        detail = f"，最后一次查询异常: {last_err}" if last_err else ""
         raise OrderError(
-            f"出票结果未知（60s 内未出票{f'，最后一次查询异常: {last_err}' if last_err else ''}），"
+            f"出票结果未知（已查询 {attempt + 1} 次、等待约 {int(time.monotonic() - started)} 秒{detail}），"
             f"请先到 12306 核对订单，避免重复下单",
             "queued_unknown",
         )
 
+    # orderId 非空即出票成功，官网的详情接口只是可选查询，对抢票结果无影响，
+    # 去掉这次请求，避免成功后再多一次网络往返。
     step("done", f"出票成功，订单号 {order_id}")
-    await client.result_order_for_dc_queue(order_id)
     return {"order_id": order_id, "enc_map": enc_map}
 
 

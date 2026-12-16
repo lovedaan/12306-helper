@@ -32,8 +32,8 @@ from app.services.ip_manager import ip_manager
 from app.services.login_service import login_service
 from app.services.order_service import OrderError, buy_candidate_ticket, buy_ticket
 from app.services.query_service import (
-    CODE_LABELS,
     SEAT_CODES,
+    SEAT_KEY_LABELS,
     collect_candidates,
     match_seats,
     query_trains,
@@ -53,6 +53,17 @@ DEFAULT_QUERY_INTERVAL = 4.0   # 任务未设置间隔时的默认值
 DEFAULT_CANDIDATE_DELAY = 10   # 无票多少分钟后才提交候补（默认值，分钟）
 MAX_ORDER_ATTEMPTS_PER_ROUND = 3  # 单轮查询最多尝试的车次+席别组合数
 EXTEND_QUERY_EVERY = 3         # 买长乘短：每多少轮查询一次更远到站（控制查询频率）
+
+# 开售前登录复查：只有"连续多次明确返回未登录"才暂停任务。
+# 网络异常/超时/unknown 一律继续抢票，避免一次抖动就放弃整个抢票窗口。
+LOGIN_CHECK_RETRIES = 3         # 复查尝试次数
+LOGIN_CHECK_RETRY_GAP = 0.4     # 两次复查间隔（秒）
+LOGIN_INVALID_CONFIRM = 2       # 需连续多少次明确 invalid 才判定失效
+
+# 候补兜底时机：准点抢票开售后先专心直接抢票，避免开售瞬间票额分批放出时过早候补。
+CANDIDATE_GRACE_SECONDS = 180       # 开售后最短观察期（秒），期间只直接抢票（用户填 0 也至少等这么久）
+PURE_CANDIDATE_EARLIEST_SECONDS = 90  # "纯候补车次"最早可在开售后多少秒提前候补
+PURE_CANDIDATE_MIN_ROUNDS = 20       # 判定纯候补车次需连续多少轮无票（每轮约数秒，20 轮≈1~2 分钟）
 
 # 下单失败后跳过"该车次+该席别"的时长（秒），按失败原因区分；其他原因沿用 10 分钟
 BLACKLIST_SECONDS = {
@@ -85,6 +96,8 @@ class _RunState:
         self.candidate_submitted = False   # 候补已提交（每个任务只提交一次）
         self.no_ticket_since: float | None = None   # 首次无票的时刻，候补等待时长从此起算
         self.candidate_announced = False   # "多久后提交候补"是否已提示
+        self.no_ticket_rounds = 0          # 连续无票轮数（用于识别"从无放票迹象"的纯候补车次）
+        self.candidate_early_announced = False  # 观察期内"暂不候补"是否已提示
         self.round = 0
         # 买长乘短的目标到站 (电报码, 站名)；False 表示对本任务不可用
         self.extend_to: tuple[str, str] | bool | None = None
@@ -176,12 +189,31 @@ class GrabScheduler:
         return True
 
     async def resume_tasks(self):
-        """重启后恢复运行中的任务"""
+        """重启后恢复运行中的任务。
+
+        - 准点抢票且开售窗口未过：保留 running 并重新拉起协程，从预热阶段续跑，
+          避免服务重启/发版导致错过开售瞬间（这是准点任务最不能接受的）。
+        - 轮询任务、已过开售窗口的准点任务：改为 paused，交由用户确认后再启动，
+          避免重启后用旧状态在后台静默下单。
+        """
         async with AsyncSessionLocal() as session:
             tasks = (await session.execute(select(TicketTask).where(TicketTask.status == "running"))).scalars().all()
+            resume_ids: list[int] = []
             for t in tasks:
-                t.status = "paused"
+                release_ts = self._release_ts(t) if t.mode == "at_release" else None
+                window_open = release_ts is not None and self.clock.now_ts() < release_ts + HOT_WINDOW_SECONDS
+                if window_open:
+                    resume_ids.append(t.id)
+                    self.log(t.id, "info", "服务已重启，准点抢票窗口未到，自动恢复抢票协程")
+                else:
+                    t.status = "paused"
+                    t.message = "服务重启后任务已暂停，请在页面确认后重新启动"
             await session.commit()
+        # 协程在 session 关闭后统一拉起，避免 _run 内部再开会话时与当前事务交错
+        for task_id in resume_ids:
+            self.jobs[task_id] = asyncio.create_task(self._run(task_id))
+        if resume_ids:
+            await self._refresh_pacer()
 
     async def shutdown(self):
         for task_id in list(self.jobs.keys()):
@@ -236,11 +268,37 @@ class GrabScheduler:
         return client
 
     async def _check_login(self, task_id: int) -> bool:
+        """开售前登录复查：仅当 12306 连续明确返回未登录才判定失效。
+
+        返回 True 表示可以继续抢票（已登录，或只是网络异常/unknown 无法确认）；
+        返回 False 表示已确认失效，需要暂停任务。
+        """
         client = login_service.get_client()
-        ok = await client.check_user()
-        if not ok:
-            self.log(task_id, "error", "12306 登录态已失效，任务暂停，请重新扫码登录后再启动")
-        return ok
+        invalid_streak = 0
+        last_state = "unknown"
+        for attempt in range(LOGIN_CHECK_RETRIES):
+            try:
+                state = await client.check_user_state()
+            except Exception:
+                state = "unknown"
+            last_state = state
+            if state == "valid":
+                return True
+            if state == "invalid":
+                invalid_streak += 1
+                if invalid_streak >= LOGIN_INVALID_CONFIRM:
+                    self.log(task_id, "error", "12306 明确返回登录态已失效，任务暂停，请重新扫码登录后再启动")
+                    return False
+            # unknown / 单次 invalid：短暂等待后再确认，避免把网络抖动当成失效
+            if attempt + 1 < LOGIN_CHECK_RETRIES:
+                await asyncio.sleep(LOGIN_CHECK_RETRY_GAP)
+        # 重试结束仍无法确认（或只有零星 invalid）→ 当作未失效，继续抢票
+        if last_state != "valid":
+            self.log(
+                task_id, "warn",
+                "登录态复查未能确认（网络异常或 12306 返回不明确），继续抢票；下单链路会强校验登录",
+            )
+        return True
 
     @staticmethod
     def _release_ts(task: TicketTask) -> float | None:
@@ -526,9 +584,10 @@ class GrabScheduler:
             matched, buy_to = await self._match_extended(task_id, task, client, trains, state, urgent)
 
         if matched:
+            state.no_ticket_rounds = 0  # 本轮有票，重置"连续无票"计数
             if not auto_submit:
                 train, seat_key, count = matched[0]
-                seat_label = CODE_LABELS.get(SEAT_CODES.get(seat_key, ""), seat_key)
+                seat_label = SEAT_KEY_LABELS.get(seat_key, seat_key)
                 self.log(task_id, "info", "已关闭自动提交，请前往 12306 手动购票")
                 await self._set_status(task_id, "success", f"发现余票: {train.train_code} {seat_label}")
                 await notify.send_all(
@@ -540,7 +599,7 @@ class GrabScheduler:
 
             # 自动下单：首选失败且属于瞬时失败时，同一轮内紧接着尝试下一个组合
             for train, seat_key, count in matched[:MAX_ORDER_ATTEMPTS_PER_ROUND]:
-                seat_label = CODE_LABELS.get(SEAT_CODES.get(seat_key, ""), seat_key)
+                seat_label = SEAT_KEY_LABELS.get(seat_key, seat_key)
                 self.log(
                     task_id, "success",
                     f"发现余票！{train.train_code} {seat_label} 余{count} "
@@ -594,7 +653,15 @@ class GrabScheduler:
         self, task_id: int, task: TicketTask, client, state: _RunState, trains,
         urgent: bool, release_ts: float | None,
     ) -> bool:
-        """尝试提交候补。返回 True 表示任务应结束。"""
+        """尝试提交候补。返回 True 表示任务应结束。
+
+        时机规则：
+        - 轮询任务：从首次无票起算 candidate_delay 分钟后提交。
+        - 准点任务：开售后先专心直接抢票 CANDIDATE_GRACE_SECONDS 秒（票额常分批放出），
+          之后仍无票才提交；用户填 0 也至少等观察期。例外：若连续多轮无票且候选车次
+          一直开放候补、从无放票迹象（疑似纯候补车次），可在开售后满
+          PURE_CANDIDATE_EARLIEST_SECONDS 且连续轮数达标时提前提交。
+        """
         if not task.allow_candidate or state.candidate_submitted:
             return False
         if urgent:
@@ -602,18 +669,9 @@ class GrabScheduler:
         now = time.time()
         if state.no_ticket_since is None:
             state.no_ticket_since = now
-        delay = task.candidate_delay
-        delay = DEFAULT_CANDIDATE_DELAY if delay is None else max(int(delay), 0)
-        # 准点抢票从开售时刻起算，轮询刷票从首次无票起算
-        base = release_ts if release_ts else state.no_ticket_since
-        if now < base + delay * 60:
-            if not state.candidate_announced:
-                state.candidate_announced = True
-                remain = max(int((base + delay * 60 - now) / 60), 0)
-                self.log(task_id, "info", f"当前无票，{remain} 分钟后仍无票将自动提交候补")
-            return False
-        if now < self._cand_cooldown_until.get(task_id, 0):
-            return False
+        state.no_ticket_rounds += 1  # 走到这里说明本轮无票（有票分支在 _query_once 已重置）
+
+        # 先收集候选（"无票 + 开放候补"的车次席别），供纯候补识别与最终提交共用
         candidates = collect_candidates(
             trains, task.train_codes or [], task.seat_types or [],
             train_date=task.train_date, time_start=task.time_start or "", time_end=task.time_end or "",
@@ -621,6 +679,46 @@ class GrabScheduler:
         black = self._train_blacklist.get(task_id, {})
         candidates = [c for c in candidates if black.get((c["train_no"], c["seat_key"]), 0) < now]
         if not candidates:
+            return False
+
+        is_release = release_ts is not None
+        delay = task.candidate_delay
+        delay = DEFAULT_CANDIDATE_DELAY if delay is None else max(int(delay), 0)
+
+        if is_release:
+            elapsed = now - release_ts
+            grace = CANDIDATE_GRACE_SECONDS
+            # 纯候补车次：开售后已过最早时间 + 连续多轮无票 + 候选持续开放候补
+            pure_candidate = (
+                elapsed >= PURE_CANDIDATE_EARLIEST_SECONDS
+                and state.no_ticket_rounds >= PURE_CANDIDATE_MIN_ROUNDS
+            )
+            wait_until = release_ts + max(delay * 60, grace)
+            if now < wait_until and not pure_candidate:
+                if not state.candidate_early_announced:
+                    state.candidate_early_announced = True
+                    remain = max(int((wait_until - now) / 60), 0)
+                    self.log(
+                        task_id, "info",
+                        f"开售后票额分批放出中，先专心直接抢票；约 {remain} 分钟后仍无票将提交候补"
+                        f"（确认永不放票的车次会更早提交）",
+                    )
+                return False
+            if pure_candidate and now < wait_until:
+                self.log(
+                    task_id, "info",
+                    "候选车次持续无票且一直开放候补，疑似纯候补车次，提前提交候补",
+                )
+        else:
+            base = state.no_ticket_since
+            if now < base + delay * 60:
+                if not state.candidate_announced:
+                    state.candidate_announced = True
+                    remain = max(int((base + delay * 60 - now) / 60), 0)
+                    self.log(task_id, "info", f"当前无票，{remain} 分钟后仍无票将自动提交候补")
+                return False
+
+        if now < self._cand_cooldown_until.get(task_id, 0):
             return False
         cand_desc = ",".join(f"{c['train_code']}({c['seat_code']})" for c in candidates)
         self.log(task_id, "info", f"无票，发现可候补车次: {cand_desc}，提交候补订单")
@@ -712,7 +810,7 @@ class GrabScheduler:
     async def _save_candidate_order(self, task: TicketTask, result: dict):
         async with AsyncSessionLocal() as session:
             seat_labels = [
-                CODE_LABELS.get(SEAT_CODES.get(k, ""), k) for k in result.get("seat_keys", [])
+                SEAT_KEY_LABELS.get(k, k) for k in result.get("seat_keys", [])
             ]
             record = OrderRecord(
                 user_id=task.user_id,
@@ -740,7 +838,7 @@ class GrabScheduler:
                 train_date=task.train_date,
                 from_station_name=task.from_station_name,
                 to_station_name=buy_to[1] if buy_to else task.to_station_name,
-                seat_types=[CODE_LABELS.get(SEAT_CODES.get(seat_key, ""), seat_key)],
+                seat_types=[SEAT_KEY_LABELS.get(seat_key, seat_key)],
                 passengers=[p.get("name") for p in (task.passengers or [])],
                 status="待支付",
                 message=(

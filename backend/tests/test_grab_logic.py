@@ -11,7 +11,14 @@ from unittest.mock import AsyncMock, patch
 from app.services import order_service
 from app.services.ip_manager import CdnPool, FAST_POOL_SIZE, QueryPacer
 from app.services.order_service import OrderError, buy_ticket, classify_order_error
-from app.services.query_service import TrainInfo, in_time_window, match_seats
+from app.services.query_service import (
+    CODE_LABELS,
+    SEAT_CODES,
+    SEAT_KEY_LABELS,
+    TrainInfo,
+    in_time_window,
+    match_seats,
+)
 from app.tasks import scheduler as sched
 
 
@@ -233,6 +240,31 @@ class PassengerPrefetchCase(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(OrderError) as ctx:
                 await buy_ticket(c, **self.kwargs())
         self.assertEqual(ctx.exception.kind, "queued_unknown")
+        # 未出票时既不能无限查询，也不能一直等：有次数上限
+        self.assertEqual(c.query_order_wait_time.await_count, order_service.WAIT_MAX_REQUESTS)
+
+    async def test_wait_queries_immediately_without_initial_sleep(self):
+        c = self.client()  # query_order_wait_time 第一次调用即返回成功
+        with patch.object(order_service.asyncio, "sleep", new=AsyncMock()) as sleep:
+            r = await buy_ticket(c, **self.kwargs())
+        self.assertEqual(r["order_id"], "E9")
+        c.query_order_wait_time.assert_awaited_once()
+        sleep.assert_not_awaited()  # 不再先睡 1 秒
+        c.result_order_for_dc_queue.assert_not_awaited()  # 成功后不再请求可选详情接口
+
+    async def test_wait_speeds_up_then_slows_down(self):
+        c = self.client()
+        # 前 20 次未出票，第 21 次仍未出票，第 22 次成功
+        c.query_order_wait_time = AsyncMock(
+            side_effect=[{"success": False, "wait_time": 1}] * 21 + [{"success": True, "order_id": "E9"}]
+        )
+        with patch.object(order_service.asyncio, "sleep", new=AsyncMock()) as sleep:
+            await buy_ticket(c, **self.kwargs())
+        self.assertEqual(c.query_order_wait_time.await_count, 22)
+        self.assertEqual(sleep.await_count, 21)
+        for call in sleep.await_args_list[: order_service.WAIT_FAST_REQUESTS]:
+            self.assertEqual(call.args, (order_service.WAIT_FAST_INTERVAL,))
+        self.assertEqual(sleep.await_args_list[-1].args, (order_service.WAIT_NORMAL_INTERVAL,))
 
     async def test_network_error_on_confirm_is_unknown_result(self):
         c = self.client()
@@ -280,6 +312,17 @@ class PureLogicCase(unittest.TestCase):
         for _ in range(50):
             self.assertNotEqual(pool.pick(), "10.0.0.1")
 
+    def test_second_seat_maps_to_er_deng_zuo_not_wu_zuo(self):
+        # 二等座与无座的 seatType 都是 "O"，从 code 反查不可靠，
+        # 展示必须走 SEAT_KEY_LABELS[seat_key]
+        self.assertEqual(SEAT_KEY_LABELS["second"], "二等座")
+        self.assertEqual(SEAT_KEY_LABELS["no_seat"], "无座")
+        # CODE_LABELS 不再有重复键覆盖：O 归一为二等座
+        self.assertEqual(SEAT_CODES["second"], "O")
+        self.assertEqual(CODE_LABELS["O"], "二等座")
+        # 展示链路：second 用 seat_key 映射，得到"二等座"
+        self.assertEqual(SEAT_KEY_LABELS.get("second", "second"), "二等座")
+
 
 class PacerCase(unittest.IsolatedAsyncioTestCase):
     async def test_normal_queries_yield_during_hot_window(self):
@@ -300,6 +343,334 @@ class PacerCase(unittest.IsolatedAsyncioTestCase):
         p.clear_hot()
         self.assertEqual(p.min_interval, 4.0)
         self.assertFalse(p.hot)
+
+
+class InitDcCase(unittest.IsolatedAsyncioTestCase):
+    """下单第 2 步 initDc 必须先 await 再读取响应正文（回归：曾误写为 await post(...).text）"""
+
+    async def test_init_dc_reads_text_from_awaited_response(self):
+        from app.services.railway_client import RailwayClient
+
+        html = """
+        <script>var globalRepeatSubmitToken = 'TOKEN123';</script>
+        <script>var DCParam = {'key_check_isChange':'CHANGE', 'leftTicketStr':'LEFT',
+        'train_location':'LOC', 'tour_flag':'dc'};</script>
+        """
+        client = RailwayClient()
+        try:
+            response = SimpleNamespace(text=html)
+            client.client.post = AsyncMock(return_value=response)
+            got = await client.init_dc()
+            client.client.post.assert_awaited_once()
+            self.assertEqual(got["token"], "TOKEN123")
+            self.assertEqual(got["info"]["key_check_isChange"], "CHANGE")
+            self.assertEqual(got["info"]["leftTicketStr"], "LEFT")
+            self.assertEqual(got["info"]["train_location"], "LOC")
+            self.assertEqual(got["info"]["tour_flag"], "dc")
+        finally:
+            await client.close()
+
+
+class TaskApiCase(unittest.IsolatedAsyncioTestCase):
+    """创建/修改任务接口必须把乘车人保存到任务上（回归：曾经只校验不保存，导致任务无乘车人）"""
+
+    def setUp(self):
+        from app.api import tasks as tasks_api
+        from app.models.models import TicketTask
+
+        self.api = tasks_api
+        self.TicketTask = TicketTask
+        self.added = []
+        added = self.added  # 供替身数据库的 add 方法使用
+
+        class FakeDb:
+            def add(self, obj):
+                added.append(obj)
+
+            async def commit(self):
+                pass
+
+            async def refresh(self, obj):
+                pass
+
+            async def get(self, model, obj_id):
+                return self.existing
+
+        self.db = FakeDb()
+        self.user = SimpleNamespace(id=1)
+        self.body = dict(
+            from_station="JIA", to_station="YI", train_date="2026-12-20", train_codes=["G1"], seat_types=["second"],
+            passengers=[{"name": "张三", "id_no": "XXX", "id_type_code": "1", "mobile": "13800000000", "ticket_type": "1"}],
+        )
+
+    async def test_create_task_saves_passengers(self):
+        await self.api.create_task(self.api.TaskCreate(**self.body), self.user, self.db)
+        task = self.added[0]
+        self.assertEqual(task.status, "pending")
+        self.assertEqual(task.passengers, [{
+            "name": "张三", "id_no": "XXX", "id_type_code": "1", "mobile": "13800000000", "ticket_type": "1",
+        }])
+
+    async def test_create_task_rejects_empty_passengers(self):
+        from fastapi import HTTPException
+        with self.assertRaises(HTTPException) as ctx:
+            await self.api.create_task(self.api.TaskCreate(**{**self.body, "passengers": []}), self.user, self.db)
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertEqual(self.added, [])
+
+    async def test_update_task_saves_passengers(self):
+        self.db.existing = self.TicketTask(id=7, user_id=1, status="pending", passengers=[])
+        await self.api.update_task(7, self.api.TaskCreate(**self.body), self.user, self.db)
+        self.assertEqual([p["id_no"] for p in self.db.existing.passengers], ["XXX"])
+
+
+class SaveOrderCase(unittest.IsolatedAsyncioTestCase):
+    """保存订单记录时席别展示必须是中文展示名，二等座不能写成无座"""
+
+    async def _capture_saved_record(self, method_name, task, *args):
+        from app.models.models import OrderRecord
+
+        saved = []
+
+        class FakeSession:
+            def add(self, obj):
+                saved.append(obj)
+
+            async def commit(self):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+        s = sched.GrabScheduler()
+        with patch.object(sched, "AsyncSessionLocal", return_value=FakeSession()):
+            await getattr(s, method_name)(task, *args)
+        self.assertEqual(len(saved), 1)
+        self.assertIsInstance(saved[0], OrderRecord)
+        return saved[0]
+
+    async def test_save_direct_order_second_shows_er_deng_zuo(self):
+        task = make_task(seat_types=["second"])
+        train = SimpleNamespace(train_code="D7128", start_time="19:10", duration="02:08")
+        record = await self._capture_saved_record("_save_order", task, train, "second", "EC123")
+        self.assertEqual(record.seat_types, ["二等座"])
+        self.assertNotIn("无座", record.seat_types)
+
+    async def test_save_candidate_order_second_shows_er_deng_zuo(self):
+        task = make_task(seat_types=["second"])
+        result = {"trains": ["G1"], "seat_keys": ["second"]}
+        record = await self._capture_saved_record("_save_candidate_order", task, result)
+        self.assertEqual(record.seat_types, ["二等座"])
+
+    async def test_save_direct_order_no_seat_still_shows_wu_zuo(self):
+        # 真正选了无座的任务仍应显示"无座"，不能被误改成二等座
+        task = make_task(seat_types=["no_seat"])
+        train = SimpleNamespace(train_code="K123", start_time="08:00", duration="10:00")
+        record = await self._capture_saved_record("_save_order", task, train, "no_seat", "EK999")
+        self.assertEqual(record.seat_types, ["无座"])
+
+
+class CandidateTimingCase(unittest.IsolatedAsyncioTestCase):
+    """候补兜底时机：准点开售后先直接抢票，避免票额分批放出时过早候补"""
+
+    async def asyncSetUp(self):
+        self.s = sched.GrabScheduler()
+        self.client = make_client()
+        self.s._set_status = AsyncMock()
+        self.s._save_candidate_order = AsyncMock()
+        self.s._save_order = AsyncMock()
+        self.buy_cand = AsyncMock(return_value={"trains": ["G1"], "seat_keys": ["second"]})
+        self.patches = [
+            patch.object(sched.notify, "send_all", new=AsyncMock()),
+            patch.object(sched, "buy_candidate_ticket", new=self.buy_cand),
+            patch.object(sched, "buy_ticket", new=AsyncMock(return_value={"order_id": "E1", "enc_map": {}})),
+        ]
+        for p in self.patches:
+            p.start()
+
+    async def asyncTearDown(self):
+        for p in self.patches:
+            p.stop()
+
+    async def _run_candidate_round(self, release_ts, candidate_delay, no_ticket_rounds=0):
+        """跑一轮无票查询，返回 (found, state)。release_ts=None 表示轮询任务。"""
+        state = sched._RunState()
+        state.no_ticket_rounds = no_ticket_rounds
+        trains = [make_train("G1", {"second": "--"})]
+        task = make_task(allow_candidate=True, candidate_delay=candidate_delay)
+        cand = [{"train_no": "G1NO", "seat_key": "second", "train_code": "G1", "seat_code": "O"}]
+        with patch.object(sched, "query_trains", new=AsyncMock(return_value=trains)):
+            with patch.object(sched, "collect_candidates", return_value=cand):
+                found = await self.s._query_once(
+                    1, task, self.client, state, auto_submit=True, release_ts=release_ts,
+                )
+        return found, state
+
+    async def test_release_32s_delay_zero_does_not_candidate(self):
+        # 本次 bug 回归：开售后 32 秒、delay=0，观察期内不得候补
+        release = time.time() - 32
+        found, state = await self._run_candidate_round(release, candidate_delay=0)
+        self.assertFalse(found)
+        self.buy_cand.assert_not_awaited()
+        self.assertFalse(state.candidate_submitted)
+
+    async def test_release_after_grace_submits_candidate(self):
+        # 开售后超过观察期（200s），delay=0 → 提交候补
+        release = time.time() - (sched.CANDIDATE_GRACE_SECONDS + 20)
+        found, state = await self._run_candidate_round(release, candidate_delay=0)
+        self.assertFalse(found)  # 候补成功不结束任务
+        self.buy_cand.assert_awaited_once()
+        self.assertTrue(state.candidate_submitted)
+
+    async def test_release_early_but_pure_candidate_submits(self):
+        # 观察期内但疑似纯候补车次（已过最早时间 90s + 连续轮数达标）→ 提前候补
+        release = time.time() - (sched.PURE_CANDIDATE_EARLIEST_SECONDS + 5)
+        found, state = await self._run_candidate_round(
+            release, candidate_delay=0,
+            no_ticket_rounds=sched.PURE_CANDIDATE_MIN_ROUNDS + 1,
+        )
+        self.assertFalse(found)
+        self.buy_cand.assert_awaited_once()
+
+    async def test_release_early_rounds_not_enough_no_candidate(self):
+        # 观察期内，轮数不够 → 不提前候补
+        release = time.time() - (sched.PURE_CANDIDATE_EARLIEST_SECONDS + 5)
+        found, state = await self._run_candidate_round(
+            release, candidate_delay=0, no_ticket_rounds=2,
+        )
+        self.assertFalse(found)
+        self.buy_cand.assert_not_awaited()
+
+    async def test_release_delay_larger_than_grace_respected(self):
+        # 用户填的 delay（10分钟）大于观察期 → 按 10 分钟，观察期后仍不候补
+        release = time.time() - (sched.CANDIDATE_GRACE_SECONDS + 20)
+        found, state = await self._run_candidate_round(release, candidate_delay=10)
+        self.buy_cand.assert_not_awaited()
+
+    async def test_poll_task_delay_zero_submits_immediately(self):
+        # 轮询任务不受观察期影响，delay=0 立即候补
+        found, state = await self._run_candidate_round(None, candidate_delay=0)
+        self.buy_cand.assert_awaited_once()
+
+
+class ResumeTaskCase(unittest.IsolatedAsyncioTestCase):
+    """服务重启后的任务恢复：未开售准点任务续跑，其余暂停"""
+
+    async def _run_resume(self, tasks, now_ts):
+        s = sched.GrabScheduler()
+
+        class FakeResult:
+            def scalars(self):
+                return self
+
+            def all(self):
+                return tasks
+
+        class FakeSession:
+            async def execute(self, *a, **k):
+                return FakeResult()
+
+            async def commit(self):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+        s.clock = SimpleNamespace(now_ts=lambda: now_ts)
+        s._run = AsyncMock()
+        s._refresh_pacer = AsyncMock()
+        with patch.object(sched, "AsyncSessionLocal", return_value=FakeSession()):
+            await s.resume_tasks()
+        return s
+
+    def _task(self, tid, mode, release_time, status="running"):
+        return SimpleNamespace(
+            id=tid, mode=mode, release_time=release_time, status=status, message="",
+        )
+
+    async def test_unreleased_at_release_task_resumes(self):
+        from datetime import datetime
+        from app.core.clock import TZ_SH
+        # 现在 13:00，开售 13:59 → 未到窗口，应续跑
+        real_now = datetime(2026, 12, 16, 13, 0, 0).replace(tzinfo=TZ_SH).timestamp()
+        task = self._task(11, "at_release", "2026-12-16 13:59:00")
+        s = await self._run_resume([task], now_ts=real_now)
+        # create_task 只调度不执行，检查 jobs 里已登记该任务
+        self.assertIn(11, s.jobs)
+        self.assertEqual(task.status, "running")
+
+    async def test_poll_task_paused(self):
+        task = self._task(4, "poll", None)
+        await self._run_resume([task], now_ts=1765861200)
+        self.assertEqual(task.status, "paused")
+        self.assertIn("重启", task.message)
+
+    async def test_past_release_window_paused(self):
+        from datetime import datetime
+        from app.core.clock import TZ_SH
+        now = datetime(2026, 12, 16, 14, 30, 0).replace(tzinfo=TZ_SH).timestamp()  # 开售 13:59 已过
+        task = self._task(8, "at_release", "2026-12-16 13:59:00")
+        s = await self._run_resume([task], now_ts=now)
+        self.assertEqual(task.status, "paused")
+        self.assertNotIn(8, s.jobs)
+
+
+class LoginCheckCase(unittest.IsolatedAsyncioTestCase):
+    """登录态三态检查：只有明确未登录才暂停，网络异常/unknown 一律继续抢票"""
+
+    async def _state_from_json(self, payload):
+        from app.services.railway_client import RailwayClient
+        c = RailwayClient()
+        with patch.object(RailwayClient, "_post_json", new=AsyncMock(return_value=payload)):
+            return await c.check_user_state()
+
+    async def test_check_user_state_valid(self):
+        self.assertEqual(await self._state_from_json({"status": True, "data": {"flag": True}}), "valid")
+        self.assertEqual(await self._state_from_json({"status": True, "data": {"isLogin": True}}), "valid")
+
+    async def test_check_user_state_invalid_when_explicit_false(self):
+        self.assertEqual(await self._state_from_json({"status": True, "data": {"flag": False}}), "invalid")
+        self.assertEqual(await self._state_from_json({"status": True, "data": {"isLogin": False}}), "invalid")
+        self.assertEqual(await self._state_from_json({"status": False, "data": {}}), "invalid")
+
+    async def test_check_user_state_unknown_on_weird_payload(self):
+        # 结构不明确不能当成失效
+        self.assertEqual(await self._state_from_json({"status": True, "data": {}}), "unknown")
+        self.assertEqual(await self._state_from_json({"foo": "bar"}), "unknown")
+
+    async def test_check_user_state_unknown_on_network_error(self):
+        from app.services.railway_client import RailwayClient
+        c = RailwayClient()
+        with patch.object(RailwayClient, "_post_json", new=AsyncMock(side_effect=Exception("timeout"))):
+            self.assertEqual(await c.check_user_state(), "unknown")
+
+    async def _check_login_with_states(self, states):
+        s = sched.GrabScheduler()
+        fake_client = SimpleNamespace(check_user_state=AsyncMock(side_effect=states))
+        with patch.object(sched.login_service, "get_client", return_value=fake_client):
+            with patch.object(sched.asyncio, "sleep", new=AsyncMock()):
+                return await s._check_login(1)
+
+    async def test_check_login_continues_on_all_unknown(self):
+        # 三次都 unknown（网络抖动）→ 继续抢票，不暂停
+        self.assertTrue(await self._check_login_with_states(["unknown", "unknown", "unknown"]))
+
+    async def test_check_login_continues_when_valid(self):
+        self.assertTrue(await self._check_login_with_states(["valid"]))
+
+    async def test_check_login_pauses_on_consecutive_invalid(self):
+        # 连续两次明确未登录 → 暂停
+        self.assertFalse(await self._check_login_with_states(["invalid", "invalid"]))
+
+    async def test_check_login_continues_on_single_invalid_then_unknown(self):
+        # 一次 invalid 后都是 unknown，未连续确认 → 继续抢票
+        self.assertTrue(await self._check_login_with_states(["invalid", "unknown", "unknown"]))
 
 
 if __name__ == "__main__":

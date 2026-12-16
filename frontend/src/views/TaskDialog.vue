@@ -71,7 +71,7 @@
       <el-form-item v-if="f.allow_candidate" label="候补等待">
         <el-input-number v-model="f.candidate_delay" :min="0" :max="1440" :step="5" style="width: 180px" />
         <span class="unit">分钟</span>
-        <div class="hint">无票持续达到该时长后才提交候补。准点抢票从开售时刻起算，轮询刷票从首次无票起算；填 0 表示发现可候补车次立即提交</div>
+        <div class="hint">无票持续达到该时长后才提交候补。轮询刷票从首次无票起算，填 0 表示立即提交；准点抢票为避免开售瞬间票额分批放出时过早候补，开售后会先专心直接抢票至少 3 分钟（确认永不放票的车次会更早提交），因此填 0 也会等约 3 分钟</div>
       </el-form-item>
 
       <el-form-item label="买长乘短">
@@ -171,20 +171,14 @@ async function open(train) {
     f.value.train_codes = [train.train_code]
     candidateTrains.value = [train.train_code]
   }
-  // 依次建议席别：根据查询结果里有票的席别
-  if (train?.seats) {
-    const available = Object.entries(train.seats).filter(([k, v]) => v === '有' || (parseInt(v) > 0)).map(([k]) => k)
-    if (available.length) f.value.seat_types = available.slice(0, 3)
-  }
-  // 所选席别全部无票且可候补 → 默认开启自动候补
+  // 席别固定默认只选二等座，不根据查询结果的可用席别自动多选
+  // （emptyForm 已是 ['second']，这里显式重置，避免任何历史状态残留）
+  f.value.seat_types = ['second']
+  // 二等座无票且该车次可候补 → 默认开启自动候补
   f.value.allow_candidate = false
   if (train?.can_candidate) {
-    const chosen = f.value.seat_types
-    const noTicket = chosen.every((k) => {
-      const v = train.seats?.[k]
-      return !v || v === '--' || v === '无' || v === '*' || parseInt(v) === 0
-    })
-    f.value.allow_candidate = noTicket
+    const v = train.seats?.second
+    f.value.allow_candidate = !v || v === '--' || v === '无' || v === '*' || parseInt(v) === 0
   }
   loadPassengers()
 }
@@ -201,12 +195,8 @@ async function openMulti(info) {
   f.value.train_date = info.train_date || localToday()
   f.value.train_codes = [...(info.train_codes || [])]
   f.value.allow_candidate = false
-  // 席别建议：取首个车次有票的席别，否则默认二等座
-  const hint = info.seats_hint || {}
-  const available = Object.entries(hint)
-    .filter(([k, v]) => v === '有' || parseInt(v) > 0)
-    .map(([k]) => k)
-  f.value.seat_types = available.length ? available.slice(0, 3) : ['second']
+  // 席别固定默认只选二等座，不根据查询结果自动多选
+  f.value.seat_types = ['second']
   loadPassengers()
 }
 

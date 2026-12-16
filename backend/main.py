@@ -35,6 +35,8 @@ async def lifespan(app: FastAPI):
             print(f"[启动] 已恢复 {user.username} 的 12306 登录会话")
     else:
         print("[启动] 未找到有效的 12306 登录会话，请扫码登录")
+    # 恢复运行中任务：未开售的准点任务自动续跑，其余改为 paused 等用户确认
+    await scheduler.resume_tasks()
     yield
     await scheduler.shutdown()
 

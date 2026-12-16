@@ -42,7 +42,7 @@ class TaskCreate(BaseModel):
     passengers: list[PassengerIn] = []
     auto_submit: bool = True
     allow_candidate: bool = False
-    candidate_delay: int = Field(10, ge=0, le=1440)  # 无票多少分钟后才提交候补
+    candidate_delay: int = Field(10, ge=0, le=1440)  # 无票多少分钟后才提交候补（准点任务另有开售后3分钟最短观察期）
     query_interval: float = Field(DEFAULT_QUERY_INTERVAL, ge=0)
     purpose_codes: str = "ADULT"
     max_retry: int = 0
@@ -81,6 +81,7 @@ def _normalized(body: TaskCreate) -> dict:
         "time_start": time_start,
         "time_end": time_end,
         "extend_destination": body.extend_destination,
+        "passengers": [p.model_dump() for p in body.passengers],  # 必须写入：调度器下单时读取该字段
         "auto_submit": body.auto_submit,
         "allow_candidate": body.allow_candidate,
         "candidate_delay": body.candidate_delay,
@@ -144,8 +145,7 @@ async def update_task(task_id: int, body: TaskCreate, user: User = Depends(get_c
         raise HTTPException(status_code=404, detail="任务不存在")
     if task.status == "running":
         raise HTTPException(status_code=400, detail="运行中的任务不能修改，请先停止")
-    if not body.passengers:
-        raise HTTPException(status_code=400, detail="请至少选择一个乘车人")
+    # 乘车人必填校验与保存统一由 _normalized 完成
     for field, value in _normalized(body).items():
         setattr(task, field, value)
     await db.commit()

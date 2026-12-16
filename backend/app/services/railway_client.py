@@ -227,20 +227,46 @@ class RailwayClient:
             raise RailwayError(f"登录失败: {self._err_msg(j)}")
         return {"apptk": j.get("apptk", ""), "username": j.get("username", ""), "raw": j}
 
-    async def check_user(self) -> bool:
-        """登录态校验。
+    async def check_user_state(self) -> str:
+        """登录态三态校验，返回 valid / invalid / unknown。
 
-        新版响应: {"status": true, "data": {"flag": true}}（flag 即登录标记）
-        旧版响应: {"status": true, "data": {"isLogin": true}}
+        - valid  ：12306 明确返回已登录
+        - invalid：12306 明确返回未登录（flag/isLogin 明确为 False）
+        - unknown：网络异常、超时、返回结构异常——无法判断，绝不能当成失效
+
+        准点抢票的预热复查必须用三态：只有 invalid 才能暂停任务，
+        unknown 说明只是这次请求没查成功，不代表登录失效。
         """
         try:
             j = await self._post_json("/otn/login/checkUser", {"_json_att": ""})
-            if j.get("status") is not True:
-                return False
-            data = j.get("data") or {}
-            return data.get("flag") is True or data.get("isLogin") is True
         except Exception:
-            return False
+            return "unknown"
+        if not isinstance(j, dict):
+            return "unknown"
+        # 新版: {"status":true,"data":{"flag":true}}；旧版: data.isLogin
+        if j.get("status") is True:
+            data = j.get("data") or {}
+            if isinstance(data, dict):
+                if data.get("flag") is True or data.get("isLogin") is True:
+                    return "valid"
+                # status 正常但明确的 False → 12306 明确说未登录
+                if ("flag" in data and data.get("flag") is False) or (
+                    "isLogin" in data and data.get("isLogin") is False
+                ):
+                    return "invalid"
+            return "unknown"  # status 正常但没有可识别的登录字段，无法判断
+        # status 明确为 False → 12306 明确否定
+        if j.get("status") is False:
+            return "invalid"
+        return "unknown"
+
+    async def check_user(self) -> bool:
+        """登录态布尔校验（兼容原有调用方）。
+
+        注意：网络异常/无法判断时返回 False（保守），
+        但 scheduler 预热复查请用 check_user_state 区分 unknown 与 invalid。
+        """
+        return await self.check_user_state() == "valid"
 
     # ---------- 余票查询 ----------
 
@@ -528,11 +554,14 @@ class RailwayClient:
 
     async def init_dc(self) -> dict:
         """步骤2：初始化订单页，提取 repeat_submit_token 及订单上下文"""
-        html = await self.client.post(
+        # 必须先 await 拿到 Response，再读取 .text；
+        # 写成 await client.post(...).text 会在协程对象上取属性，触发 AttributeError
+        resp = await self.client.post(
             settings.BASE_URL + "/otn/confirmPassenger/initDc",
             data={"_json_att": ""},
             headers=self._referer(settings.TICKET_REFERER),
-        ).text
+        )
+        html = resp.text
         if "error.html" in html[:500] or "欢迎您使用中国铁路客户服务中心网站" in html and "globalRepeatSubmitToken" not in html:
             if "登录" in html[:2000]:
                 raise RailwayError("登录已过期，请重新扫码登录")
