@@ -286,7 +286,17 @@ async def buy_candidate_ticket(
         step("rate", f"12306 预估成功率: {rate['result']}%")
 
     step("confirm", "确认候补订单")
-    await client.after_nate_confirm_hb(passenger_info, plans, hb_train)
+    try:
+        await client.after_nate_confirm_hb(passenger_info, plans, hb_train)
+    except RailwayError as e:
+        # allEncStr 是会话绑定的动态加密串，预取缓存可能已过期导致"参数不正确"。
+        # 强制刷新乘车人信息（丢弃缓存）后重试一次。
+        if "参数不正确" in str(e) or "已过期" in str(e):
+            step("confirm", "确认失败（加密串可能过期），刷新乘车人信息后重试")
+            passenger_info = await build_candidate_passenger_info(client, passengers, enc_map=None)
+            await client.after_nate_confirm_hb(passenger_info, plans, hb_train)
+        else:
+            raise
     step("wait", "候补排队确认")
     await client.after_nate_query_queue()
 

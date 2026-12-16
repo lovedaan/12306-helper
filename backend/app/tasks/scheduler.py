@@ -625,7 +625,7 @@ class GrabScheduler:
                 candidates=candidates,
                 passengers=task.passengers or [],
                 on_progress=lambda step, msg: self.log(task_id, "info", f"[候补] {msg}"),
-                enc_map=state.enc_map,
+                enc_map=None,  # 候补是低频关键操作：强制取新鲜乘车人数据，避免预取缓存的 allEncStr 过期
             )
         except Exception as e:
             await self._on_candidate_fail(task_id, str(e))
