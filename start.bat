@@ -19,8 +19,9 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
-for /f "delims=v tokens=2" %%i in ('node -v') do set "NODE_VER=%%i"
-for /f "delims=. tokens=1" %%a in ("%NODE_VER%") do set "NODE_MAJOR=%%a"
+for /f %%i in ('node -v') do set "NODE_VER=%%i"
+set "NODE_VER=%NODE_VER:v=%"
+for /f "delims=. tokens=1" %%a in ("%NODE_VER%.") do set "NODE_MAJOR=%%a"
 if %NODE_MAJOR% LSS 18 (
     echo [错误] 当前 Node 版本 %NODE_VER% 过低，前端 Vite 需要 Node 18 及以上。
     echo        如果装有 nvm，请先执行: nvm use 18
@@ -29,11 +30,21 @@ if %NODE_MAJOR% LSS 18 (
 )
 if not exist "backend\data" mkdir "backend\data"
 
-echo [1/2] 启动后端 http://127.0.0.1:8000 ...
-start "12306-backend" cmd /k "cd /d %~dp0backend && python main.py"
+netstat -ano | findstr ":8000 " | findstr "LISTENING" >nul 2>nul
+if not errorlevel 1 (
+    echo [跳过] 后端已在运行（端口 8000 被占用），无需重复启动
+) else (
+    echo [1/2] 启动后端 http://127.0.0.1:8000 ...
+    start "12306-backend" cmd /k "cd /d %~dp0backend && python main.py"
+)
 
-echo [2/2] 启动前端 http://localhost:5173 ...
-start "12306-frontend" cmd /k "cd /d %~dp0frontend && npm run dev"
+netstat -ano | findstr ":5173 " | findstr "LISTENING" >nul 2>nul
+if not errorlevel 1 (
+    echo [跳过] 前端已在运行（端口 5173 被占用），无需重复启动
+) else (
+    echo [2/2] 启动前端 http://localhost:5173 ...
+    start "12306-frontend" cmd /k "cd /d %~dp0frontend && npm run dev"
+)
 
 echo.
 echo 正在等待服务启动（约 10 秒）...
