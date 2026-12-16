@@ -765,27 +765,34 @@ class RailwayClient:
         - 其余: sessionId/sig/encryptedData 空、scene=nc_login、if_receive_wseat=N、
           realize_limit_time_diff=360（开车前6小时）、add_train_flag=N
         """
-        j = await self._after_nate_post(
-            "confirmHB",
-            {
-                "passengerInfo": passenger_info,
-                "jzParam": "",
-                "hbTrain": hb_train,
-                "lkParam": "",
-                "sessionId": "",
-                "sig": "",
-                "scene": "nc_login",
-                "encryptedData": "",
-                "if_receive_wseat": "N",
-                "realize_limit_time_diff": "360",
-                "plans": plans,
-                "tmp_train_date": "",
-                "tmp_train_time": "",
-                "add_train_flag": "N",
-                "add_train_seat_type_code": "",
-            },
-        )
+        payload = {
+            "passengerInfo": passenger_info,
+            "jzParam": "",
+            "hbTrain": hb_train,
+            "lkParam": "",
+            "sessionId": "",
+            "sig": "",
+            "scene": "nc_login",
+            "encryptedData": "",
+            "if_receive_wseat": "N",
+            "realize_limit_time_diff": "360",
+            "plans": plans,
+            "tmp_train_date": "",
+            "tmp_train_time": "",
+            "add_train_flag": "N",
+            "add_train_seat_type_code": "",
+        }
+        j = await self._after_nate_post("confirmHB", payload)
         if not j.get("status"):
+            # 失败时输出脱敏参数，便于定位参数问题（隐藏加密串中段与 secretStr 细节）
+            dbg_pi = ";".join(
+                "#".join(p.split("#")[:4]) + "#..."
+                for p in passenger_info.split(";") if p
+            )
+            dbg_plans = ";".join(
+                (seg[:12] + "..." + seg[-12:]) for seg in plans.split("|") if seg
+            )
+            print(f"[confirmHB 失败] payload: passengerInfo={dbg_pi} hbTrain={hb_train} plans={dbg_plans}")
             raise RailwayError(f"确认候补订单失败: {self._err_msg(j)}")
         data = j.get("data") or {}
         if not data.get("flag"):
