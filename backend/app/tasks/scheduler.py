@@ -364,6 +364,11 @@ class GrabScheduler:
                 if not t or t.status != "running":
                     self.log(task_id, "info", "任务状态已变更，退出轮询")
                     return
+            # 乘车人配置防呆：无乘车人的任务无法下单，直接暂停并给出明确指引
+            if not t.passengers:
+                self.log(task_id, "warn", "任务未配置乘车人，已自动暂停。请删除该任务并重新创建（创建时需选择乘车人）")
+                await self._set_status(task_id, "paused", "未配置乘车人，已自动暂停，请重建任务并选择乘车人")
+                return
             # 截止时间（FairTicket STOP_AT 思路）：到点自动停止，防止任务无限跑
             if stop_dt and datetime.now(TZ_SH) >= stop_dt:
                 self.log(task_id, "warn", f"已到达任务截止时间 {stop_dt.strftime('%m-%d %H:%M')}，任务自动停止")

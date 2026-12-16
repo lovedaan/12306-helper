@@ -241,6 +241,11 @@ async def buy_candidate_ticket(
     """
     step = on_progress or (lambda s, m: None)
 
+    if not passengers:
+        raise RailwayError("任务未配置乘车人，请在任务中添加乘车人后重试")
+    if not candidates:
+        raise RailwayError("无可提交的候补车次组合")
+
     step("passengers", "获取乘车人信息")
     passenger_info = await build_candidate_passenger_info(client, passengers, enc_map)
 

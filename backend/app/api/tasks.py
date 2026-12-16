@@ -144,6 +144,8 @@ async def update_task(task_id: int, body: TaskCreate, user: User = Depends(get_c
         raise HTTPException(status_code=404, detail="任务不存在")
     if task.status == "running":
         raise HTTPException(status_code=400, detail="运行中的任务不能修改，请先停止")
+    if not body.passengers:
+        raise HTTPException(status_code=400, detail="请至少选择一个乘车人")
     for field, value in _normalized(body).items():
         setattr(task, field, value)
     await db.commit()
