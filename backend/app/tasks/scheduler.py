@@ -116,6 +116,9 @@ class GrabScheduler:
         # task_id -> {(车次号, 席别key): 黑屋截止}
         self._train_blacklist: dict[int, dict[tuple[str, str], float]] = {}
         self._night_logged: dict[int, bool] = {}          # task_id -> 夜间提示是否已打印
+        # 全局下单互斥锁：所有任务共用同一个 12306 登录会话，initDc/afterNate 的
+        # 订单上下文存在服务端会话里，并发下单会互相覆盖 → 必须串行
+        self.order_lock = asyncio.Lock()
 
     async def _refresh_pacer(self):
         """全局查询节流：取所有运行中任务的最小间隔（FairTicket 全局起点限速思路）。
@@ -606,23 +609,25 @@ class GrabScheduler:
                     f"({train.start_time}-{train.arrive_time})",
                 )
                 try:
-                    result = await buy_ticket(
-                        client,
-                        train_date=task.train_date,
-                        secret_str=train.secret_str,
-                        from_name=task.from_station_name or train.from_station,
-                        to_name=buy_to[1] if buy_to else (task.to_station_name or train.to_station),
-                        train_no=train.train_no,
-                        train_code=train.train_code,
-                        from_code=client.resolve_station_code(task.from_station),
-                        to_code=buy_to[0] if buy_to else client.resolve_station_code(task.to_station),
-                        left_ticket=train.secret_str,  # leftTicketStr 以 initDc 为准，此处兜底
-                        location_code=train.location_code,
-                        seat_type=SEAT_CODES[seat_key],
-                        passengers=task.passengers or [],
-                        on_progress=lambda step, msg: self.log(task_id, "info", f"[下单] {msg}"),
-                        enc_map=state.enc_map,
-                    )
+                    # 全局下单锁：同账号订单上下文串行，防止多任务并发下单互相覆盖
+                    async with self.order_lock:
+                        result = await buy_ticket(
+                            client,
+                            train_date=task.train_date,
+                            secret_str=train.secret_str,
+                            from_name=task.from_station_name or train.from_station,
+                            to_name=buy_to[1] if buy_to else (task.to_station_name or train.to_station),
+                            train_no=train.train_no,
+                            train_code=train.train_code,
+                            from_code=client.resolve_station_code(task.from_station),
+                            to_code=buy_to[0] if buy_to else client.resolve_station_code(task.to_station),
+                            left_ticket=train.secret_str,  # leftTicketStr 以 initDc 为准，此处兜底
+                            location_code=train.location_code,
+                            seat_type=SEAT_CODES[seat_key],
+                            passengers=task.passengers or [],
+                            on_progress=lambda step, msg: self.log(task_id, "info", f"[下单] {msg}"),
+                            enc_map=state.enc_map,
+                        )
                 except OrderError as e:
                     if "乘车人" in str(e):
                         state.enc_map = None  # 乘车人信息可能已变化，下次下单重新获取
@@ -723,13 +728,15 @@ class GrabScheduler:
         cand_desc = ",".join(f"{c['train_code']}({c['seat_code']})" for c in candidates)
         self.log(task_id, "info", f"无票，发现可候补车次: {cand_desc}，提交候补订单")
         try:
-            result = await buy_candidate_ticket(
-                client,
-                candidates=candidates,
-                passengers=task.passengers or [],
-                on_progress=lambda step, msg: self.log(task_id, "info", f"[候补] {msg}"),
-                enc_map=None,  # 候补是低频关键操作：强制取新鲜乘车人数据，避免预取缓存的 allEncStr 过期
-            )
+            # 全局下单锁：候补确认同样占用同账号订单上下文，与直接下单互斥
+            async with self.order_lock:
+                result = await buy_candidate_ticket(
+                    client,
+                    candidates=candidates,
+                    passengers=task.passengers or [],
+                    on_progress=lambda step, msg: self.log(task_id, "info", f"[候补] {msg}"),
+                    enc_map=None,  # 候补是低频关键操作：强制取新鲜乘车人数据，避免预取缓存的 allEncStr 过期
+                )
         except Exception as e:
             await self._on_candidate_fail(task_id, str(e))
             if self._is_login_expired(str(e)):

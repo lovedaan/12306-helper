@@ -41,6 +41,11 @@ async def init_db():
                 await conn.execute(text(stmt))
             except Exception:
                 pass
+        # WAL 模式：多任务并发读写时避免 "database is locked"（持久化设置，只需执行一次）
+        try:
+            await conn.execute(text("PRAGMA journal_mode=WAL"))
+        except Exception:
+            pass
         # 一次性修正：旧版轮询在全局节流之后又额外睡眠一个间隔，实际查询间隔是设定值的两倍。
         # 新版去掉了多余的等待，为保持升级前已有任务的真实查询频率不变，把它们的间隔设置翻倍。
         done = (
