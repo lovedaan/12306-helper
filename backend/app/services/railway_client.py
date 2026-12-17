@@ -828,13 +828,36 @@ class RailwayClient:
             raise RailwayError(f"确认候补订单失败: {data.get('msg') or '未知原因'}")
         return data
 
-    async def after_nate_query_queue(self, retries: int = 10) -> bool:
-        """候补⑥：排队确认，status=true 即候补下单成功"""
+    async def after_nate_query_queue(self, retries: int = 10) -> dict:
+        """候补⑥：排队确认。
+
+        顶层 status=true 只代表接口调用成功，不代表候补单生成。
+        必须以 data.flag 为真且 data.reserve_no 非空作为成功条件；
+        12306 明确返回冲突/失败时立即抛错，不继续空等。
+        """
         last_msg = ""
         for _ in range(retries):
             j = await self._after_nate_post("queryQueue", {"_json_att": ""})
-            if j.get("status"):
-                return True
-            last_msg = self._err_msg(j)
+            data = j.get("data") or {}
+            msg = str(data.get("msg") or "")
+            if not msg and not j.get("status"):
+                msg = self._err_msg(j)
+            reserve_no = str(data.get("reserve_no") or "").strip()
+            flag = bool(data.get("flag"))
+            is_async = bool(data.get("isAsync"))
+            status = str(data.get("status") or "")
+
+            if flag and reserve_no:
+                return {"reserve_no": reserve_no, "status": status, "msg": msg}
+
+            # 12306 明确业务失败：立即失败，避免误报成功或无意义轮询
+            if msg and any(k in msg for k in ("冲突", "失败", "无效", "过期", "不能候补")):
+                raise RailwayError(msg)
+            if is_async and status == "-1":
+                raise RailwayError(msg or "候补排队失败")
+            if not is_async and flag is False and msg:
+                raise RailwayError(msg)
+
+            last_msg = msg or "排队中"
             await asyncio.sleep(1)
-        raise RailwayError(f"候补排队确认失败: {last_msg or '超时'}")
+        raise RailwayError(f"候补排队确认失败: {last_msg or '超时'}（未返回候补单号，12306 未生成候补订单）")

@@ -104,7 +104,8 @@ class _RunState:
 
 
 class GrabScheduler:
-    CANDIDATE_COOLDOWN_SECONDS = 60  # 候补提交失败后的冷却时间，防止高频重试触发风控
+    CANDIDATE_COOLDOWN_SECONDS = 60      # 候补提交失败后的初始冷却时间，防止高频重试触发风控
+    CANDIDATE_COOLDOWN_MAX_SECONDS = 600  # 连续失败时指数退避的上限（10 分钟）
 
     def __init__(self):
         self.jobs: dict[int, asyncio.Task] = {}
@@ -112,6 +113,8 @@ class GrabScheduler:
         self.clock = ServerClock("https://kyfw.12306.cn/otn/leftTicket/init")
         self._state: dict[int, _RunState] = {}
         self._cand_cooldown_until: dict[int, float] = {}  # task_id -> 冷却截止时间戳
+        self._cand_fail_count: dict[int, int] = {}        # task_id -> 连续候补失败次数（指数退避用）
+        self._cand_cool_logged: dict[int, float] = {}     # task_id -> 上次"冷却中仍在抢票"提示时间
         self._query_fail: dict[int, int] = {}             # task_id -> 连续查询失败次数（退避用）
         # task_id -> {(车次号, 席别key): 黑屋截止}
         self._train_blacklist: dict[int, dict[tuple[str, str], float]] = {}
@@ -169,6 +172,8 @@ class GrabScheduler:
             await session.commit()
         self.logs.setdefault(task_id, deque(maxlen=300)).clear()
         self._cand_cooldown_until.pop(task_id, None)
+        self._cand_fail_count.pop(task_id, None)
+        self._cand_cool_logged.pop(task_id, None)
         self._query_fail[task_id] = 0
         self._train_blacklist.pop(task_id, None)
         self.log(task_id, "info", "任务已启动")
@@ -581,6 +586,12 @@ class GrabScheduler:
         time_end = task.time_end or ""
 
         matched = self._not_blacklisted(task_id, match_seats(trains, train_codes, seat_types, time_start, time_end))
+        # 每轮查询都打一条，明确告诉用户任务在刷票（避免无票静默时看起来像卡死）
+        self.log(
+            task_id, "info",
+            f"第 {state.round} 轮查询：查到 {len(trains)} 个车次，"
+            + (f"命中 {len(matched)} 个有票组合" if matched else "目标车次暂无符合条件的余票"),
+        )
         buy_to: tuple[str, str] | None = None  # 买长乘短时实际购票到的 (电报码, 站名)
 
         if not matched and task.extend_destination and auto_submit:
@@ -724,6 +735,14 @@ class GrabScheduler:
                 return False
 
         if now < self._cand_cooldown_until.get(task_id, 0):
+            # 冷却期间不提交候补，但直接抢票照常进行；节流提示避免"看起来像停了"
+            if now - self._cand_cool_logged.get(task_id, 0) >= 60:
+                self._cand_cool_logged[task_id] = now
+                remain = int(self._cand_cooldown_until[task_id] - now)
+                self.log(
+                    task_id, "info",
+                    f"候补冷却中（约 {remain}s 后重试）——任务仍在正常运行，持续刷余票并直接下单，未停止",
+                )
             return False
         cand_desc = ",".join(f"{c['train_code']}({c['seat_code']})" for c in candidates)
         self.log(task_id, "info", f"无票，发现可候补车次: {cand_desc}，提交候补订单")
@@ -743,18 +762,22 @@ class GrabScheduler:
                 return True  # 已暂停，任务结束
             return False
         self._cand_cooldown_until.pop(task_id, None)
+        self._cand_fail_count.pop(task_id, None)  # 候补成功，重置退避计数
         state.candidate_submitted = True
         trains_str = ",".join(result["trains"])
+        reserve_no = result.get("reserve_no") or result.get("order_id") or ""
         self.log(
             task_id, "success",
-            f"🎉 候补下单成功！车次: {trains_str}，请 30 分钟内到 12306 支付预付款。"
-            f"任务继续刷直接购票，刷到票后可直接购买；如不再需要候补请到 12306 取消",
+            f"🎉 候补下单成功！候补单号: {reserve_no}，车次: {trains_str}，"
+            f"请 30 分钟内到 12306 支付预付款。任务继续刷直接购票，刷到票后可直接购买；"
+            f"如不再需要候补请到 12306 取消",
         )
-        await self._set_status(task_id, "running", "候补已提交，继续刷直接购票")
+        await self._set_status(task_id, "running", f"候补已提交（{reserve_no}），继续刷直接购票")
         await self._save_candidate_order(task, result)
         await notify.send_all(
             "【12306助手】候补下单成功！",
             f"{task.train_date} {task.from_station_name}->{task.to_station_name}\n"
+            f"候补单号: {reserve_no}\n"
             f"候补车次: {trains_str}\n"
             f"请在 30 分钟内登录 12306 支付预付款，12306 有票后将自动兑现出票。\n"
             f"任务会继续刷直接购票，刷到票后请在 12306 处理不再需要的候补单。",
@@ -803,26 +826,48 @@ class GrabScheduler:
             self.log(task_id, "error", "12306 登录已失效，任务已自动暂停。请重新扫码登录后再启动任务")
             await self._set_status(task_id, "paused", "登录已失效，请重新扫码登录")
             return
+        if "冲突" in msg:
+            # 账号已有同行程车票时 12306 直接拒绝生成候补单，重试无意义
+            self.log(
+                task_id, "error",
+                f"候补未生成：{msg}。12306 未创建候补单；账号已有同行程车票时会持续拒绝候补。"
+                f"任务未停止，继续直接抢票；候补 10 分钟内不再重试",
+            )
+            self._cand_cooldown_until[task_id] = time.time() + self.CANDIDATE_COOLDOWN_MAX_SECONDS
+            self._cand_cool_logged.pop(task_id, None)
+            return
+        # 连续失败指数退避：60s → 120s → 240s → ... 封顶 600s，避免容量限制反复重试触发风控
+        fails = self._cand_fail_count.get(task_id, 0) + 1
+        self._cand_fail_count[task_id] = fails
+        cooldown = min(
+            self.CANDIDATE_COOLDOWN_SECONDS * (2 ** (fails - 1)),
+            self.CANDIDATE_COOLDOWN_MAX_SECONDS,
+        )
         if "候补订单较多" in msg or "更换车次" in msg or "排队人数" in msg:
             self.log(
                 task_id, "warn",
                 f"候补排队拥挤（非账号问题）：{msg}"
-                f"——已进入 {self.CANDIDATE_COOLDOWN_SECONDS}s 冷却，之后自动重试；"
-                f"建议增加备选车次/席别提高成功率",
+                f"——已进入 {cooldown}s 冷却（连续第 {fails} 次，冷却自动延长），之后自动重试；"
+                f"任务未停止，继续正常刷余票并直接下单；建议增加备选车次/席别提高成功率",
             )
         else:
-            self.log(task_id, "error", f"候补下单失败: {msg}（{self.CANDIDATE_COOLDOWN_SECONDS}s 后自动重试）")
-        self._cand_cooldown_until[task_id] = time.time() + self.CANDIDATE_COOLDOWN_SECONDS
+            self.log(
+                task_id, "error",
+                f"候补下单失败: {msg}（{cooldown}s 后自动重试，任务继续直接抢票）",
+            )
+        self._cand_cooldown_until[task_id] = time.time() + cooldown
+        self._cand_cool_logged.pop(task_id, None)  # 冷却状态变化，允许立即给出一次提示
 
     async def _save_candidate_order(self, task: TicketTask, result: dict):
         async with AsyncSessionLocal() as session:
             seat_labels = [
                 SEAT_KEY_LABELS.get(k, k) for k in result.get("seat_keys", [])
             ]
+            reserve_no = result.get("reserve_no") or result.get("order_id") or ""
             record = OrderRecord(
                 user_id=task.user_id,
                 task_id=task.id,
-                order_id="",
+                order_id=reserve_no,
                 train_code=",".join(result["trains"]),
                 train_date=task.train_date,
                 from_station_name=task.from_station_name,
@@ -830,7 +875,7 @@ class GrabScheduler:
                 seat_types=seat_labels,
                 passengers=[p.get("name") for p in (task.passengers or [])],
                 status="候补待支付",
-                message="候补订单已提交，请及时支付预付款，12306 有票后自动兑现出票",
+                message=f"候补单号 {reserve_no} 已提交，请及时支付预付款，12306 有票后自动兑现出票",
             )
             session.add(record)
             await session.commit()

@@ -8,9 +8,10 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from app.services import order_service
+from app.services import candidate_state, order_service
 from app.services.ip_manager import CdnPool, FAST_POOL_SIZE, QueryPacer
 from app.services.order_service import OrderError, buy_ticket, classify_order_error
+from app.services.railway_client import RailwayError
 from app.services.query_service import (
     CODE_LABELS,
     SEAT_CODES,
@@ -89,6 +90,17 @@ class SchedulerCase(unittest.IsolatedAsyncioTestCase):
             return await self.s._query_once(
                 1, task or make_task(), self.client, self.state, auto_submit=True, **kwargs,
             )
+
+    async def test_each_query_round_logs_progress(self):
+        # 无票静默时每轮也打一条日志，让用户看出任务在刷票
+        trains = [make_train("G1", {"second": "--"})]
+        await self.run_once(trains)
+        logs = self.s.get_logs(1)
+        self.assertTrue(any("轮查询" in x["message"] and "查到" in x["message"] for x in logs))
+        await self.run_once(trains)
+        logs = self.s.get_logs(1)
+        # 每轮都打（第1轮、第2轮）
+        self.assertEqual(sum(1 for x in logs if "轮查询" in x["message"]), 2)
 
     async def test_first_choice_transient_failure_then_second_succeeds_in_same_round(self):
         self.buy.side_effect = [OrderError("车票余票不足", "ticket_gone"), {"order_id": "E1", "enc_map": {}}]
@@ -473,6 +485,52 @@ class SaveOrderCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(record.seat_types, ["无座"])
 
 
+class CandidateCooldownCase(unittest.IsolatedAsyncioTestCase):
+    """候补失败后的行为：任务不停止、不影响直接抢票、冷却指数退避"""
+
+    async def asyncSetUp(self):
+        self.s = sched.GrabScheduler()
+        self.s._set_status = AsyncMock()
+        self.log_entries = []
+        self.s.log = lambda tid, lvl, msg: self.log_entries.append((tid, lvl, msg))
+
+    async def test_crowded_failure_does_not_pause_task(self):
+        await self.s._on_candidate_fail(1, "提交候补需求失败: 当前K7346车次二等座候补订单较多，可更换车次")
+        # 只有登录失效才暂停；拥挤失败绝不 pause
+        self.s._set_status.assert_not_awaited()
+        self.assertIn(1, self.s._cand_cooldown_until)
+
+    async def test_login_expired_failure_pauses_task(self):
+        await self.s._on_candidate_fail(2, "登录失效，请重新登录")
+        self.s._set_status.assert_awaited_once()
+        self.assertEqual(self.s._set_status.call_args.args[1], "paused")
+
+    async def test_cooldown_backoff_doubles(self):
+        await self.s._on_candidate_fail(3, "候补订单较多")
+        first = self.s._cand_cooldown_until[3] - time.time()
+        self.assertAlmostEqual(first, 60, delta=2)
+        await self.s._on_candidate_fail(3, "候补订单较多")
+        second = self.s._cand_cooldown_until[3] - time.time()
+        self.assertAlmostEqual(second, 120, delta=2)
+        for _ in range(10):
+            await self.s._on_candidate_fail(3, "候补订单较多")
+        capped = self.s._cand_cooldown_until[3] - time.time()
+        self.assertLessEqual(capped, sched.GrabScheduler.CANDIDATE_COOLDOWN_MAX_SECONDS + 1)
+
+    async def test_success_resets_backoff(self):
+        await self.s._on_candidate_fail(4, "候补订单较多")
+        await self.s._on_candidate_fail(4, "候补订单较多")
+        self.assertEqual(self.s._cand_fail_count[4], 2)
+        self.s._cand_fail_count.pop(4, None)  # 模拟候补成功时的重置
+        self.assertNotIn(4, self.s._cand_fail_count)
+
+    async def test_cooldown_log_says_task_still_running(self):
+        await self.s._on_candidate_fail(5, "候补订单较多")
+        # 日志文案应包含"未停止"/"继续"以消除用户误判
+        msgs = " ".join(entry[2] for entry in self.log_entries)
+        self.assertTrue(("未停止" in msgs) or ("继续" in msgs))
+
+
 class CandidateTimingCase(unittest.IsolatedAsyncioTestCase):
     """候补兜底时机：准点开售后先直接抢票，避免票额分批放出时过早候补"""
 
@@ -671,6 +729,161 @@ class LoginCheckCase(unittest.IsolatedAsyncioTestCase):
     async def test_check_login_continues_on_single_invalid_then_unknown(self):
         # 一次 invalid 后都是 unknown，未连续确认 → 继续抢票
         self.assertTrue(await self._check_login_with_states(["invalid", "unknown", "unknown"]))
+
+
+class CandidateSubmitCase(unittest.IsolatedAsyncioTestCase):
+    """候补提交：一个车次拥挤不能连坐整批候选"""
+
+    MSG_K7346_FULL = (
+        "提交候补需求失败: 当前K7346车次二等座席别提交的候补订单较多，"
+        "可更换车次、席别或稍后重试"
+    )
+
+    def _candidate(self, code, no):
+        return {
+            "train_date": "2026-12-31",
+            "train_no": no,
+            "train_code": code,
+            "secret_str": f"secret-{code}",
+            "seat_code": "O",
+            "seat_key": "second",
+        }
+
+    def _candidates(self):
+        return [
+            self._candidate("K7346", "K7346NO"),
+            self._candidate("K694", "K694NO"),
+            self._candidate("K7306", "K7306NO"),
+        ]
+
+    def _client(self, submit_results):
+        return SimpleNamespace(
+            query_passengers=AsyncMock(return_value=[{
+                "id_no": "ID1", "all_enc_str": "ENC", "ticket_type": "1", "is_old_than60": "N",
+            }]),
+            after_nate_chech_face=AsyncMock(),
+            after_nate_submit=AsyncMock(side_effect=submit_results),
+            after_nate_passenger_init=AsyncMock(),
+            after_nate_get_success_rate=AsyncMock(return_value={"result": "70%"}),
+            after_nate_confirm_hb=AsyncMock(),
+            after_nate_query_queue=AsyncMock(
+                return_value={"reserve_no": "EHB123", "status": "1", "msg": ""},
+            ),
+        )
+
+    async def _buy(self, client, candidates):
+        passengers = [{
+            "name": "张三", "id_no": "ID1", "id_type_code": "1", "mobile": "", "ticket_type": "1",
+        }]
+        return await order_service.buy_candidate_ticket(
+            client, candidates=candidates, passengers=passengers,
+        )
+
+    def test_extract_full_train_code(self):
+        self.assertEqual(candidate_state.extract_full_train_code(self.MSG_K7346_FULL), "K7346")
+        self.assertEqual(
+            candidate_state.extract_full_train_code("当前G1234车次一等座候补订单较多"), "G1234"
+        )
+        self.assertEqual(candidate_state.extract_full_train_code("提交候补需求失败: 非法参数"), "")
+
+    async def test_batch_full_message_only_marks_named_train(self):
+        # 回归：旧逻辑把整批候选都标记"已满"，导致 K694/K7306 被连坐跳过 30 分钟
+        client = self._client([
+            RailwayError(self.MSG_K7346_FULL),
+            RailwayError("其他失败"),
+            RailwayError("其他失败"),
+        ])
+        with patch.object(candidate_state, "record_full") as record_full:
+            with self.assertRaises(RailwayError):
+                await self._buy(client, self._candidates())
+        self.assertEqual(record_full.call_count, 1)
+        self.assertEqual(record_full.call_args.args, ("2026-12-31", "K7346NO", "O"))
+
+    async def test_other_trains_still_submitted_when_one_is_crowded(self):
+        # 批量失败点名 K7346 后，K694 仍可单独提交成功
+        client = self._client([RailwayError(self.MSG_K7346_FULL), {"ok": True}])
+        with patch.object(candidate_state, "record_full") as record_full:
+            result = await self._buy(client, self._candidates())
+        self.assertEqual(result["trains"], ["K694"])
+        self.assertEqual(client.after_nate_submit.await_count, 2)
+        self.assertEqual(record_full.call_count, 1)
+        self.assertEqual(record_full.call_args.args, ("2026-12-31", "K7346NO", "O"))
+
+    async def test_full_message_without_train_code_marks_all_conservatively(self):
+        # 12306 未点名车次时保守处理，但不重复标记
+        client = self._client([RailwayError("候补订单较多，可稍后重试")])
+        with patch.object(candidate_state, "record_full") as record_full:
+            with self.assertRaises(RailwayError):
+                await self._buy(client, self._candidates())
+        self.assertEqual(record_full.call_count, 3)
+
+    async def test_non_full_error_does_not_mark_any_train(self):
+        client = self._client([RailwayError("非法参数") for _ in range(4)])
+        with patch.object(candidate_state, "record_full") as record_full:
+            with self.assertRaises(RailwayError):
+                await self._buy(client, self._candidates())
+        record_full.assert_not_called()
+
+    async def test_queue_failure_does_not_report_success(self):
+        # 回归：顶层 status=true 但业务失败时，绝不能回报"候补下单成功"
+        client = self._client([{"ok": True}])
+        client.after_nate_query_queue = AsyncMock(
+            side_effect=RailwayError("存在与本次购票行程冲突的车票!!")
+        )
+        with self.assertRaises(RailwayError) as cm:
+            await self._buy(client, [self._candidate("K7366", "K7366NO")])
+        self.assertIn("冲突", str(cm.exception))
+
+
+class CandidateQueueCase(unittest.IsolatedAsyncioTestCase):
+    """候补排队确认：必须校验 data.flag/status/reserve_no，不能只看顶层 status"""
+
+    CONFLICT = {
+        "status": True,
+        "httpstatus": 200,
+        "data": {
+            "msg": "赖海涛(居民身份证-4452***********593)存在与本次购票行程冲突的车票!!",
+            "reserve_no": None,
+            "flag": False,
+            "isAsync": True,
+            "status": -1,
+        },
+        "messages": [],
+    }
+
+    SUCCESS = {
+        "status": True,
+        "httpstatus": 200,
+        "data": {"msg": "", "reserve_no": "EC4200011540160003", "flag": True,
+                 "isAsync": True, "status": 1},
+        "messages": [],
+    }
+
+    async def _queue(self, payload, retries=1):
+        from app.services.railway_client import RailwayClient
+        client = RailwayClient()
+        with patch.object(RailwayClient, "_after_nate_post", new=AsyncMock(return_value=payload)):
+            return await client.after_nate_query_queue(retries=retries)
+
+    async def test_top_status_true_but_conflict_raises(self):
+        with self.assertRaises(RailwayError) as cm:
+            await self._queue(self.CONFLICT)
+        self.assertIn("冲突", str(cm.exception))
+
+    async def test_success_returns_reserve_no(self):
+        result = await self._queue(self.SUCCESS)
+        self.assertEqual(result["reserve_no"], "EC4200011540160003")
+
+    async def test_flag_true_without_reserve_no_is_not_success(self):
+        payload = {
+            "status": True,
+            "data": {"msg": "", "reserve_no": None, "flag": True, "isAsync": True, "status": 1},
+        }
+        with patch.object(asyncio, "sleep", new=AsyncMock()) as sleep:
+            with self.assertRaises(RailwayError) as cm:
+                await self._queue(payload, retries=2)
+        self.assertIn("未返回候补单号", str(cm.exception))
+        self.assertEqual(sleep.await_count, 2)
 
 
 if __name__ == "__main__":

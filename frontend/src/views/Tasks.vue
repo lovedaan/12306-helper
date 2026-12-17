@@ -7,6 +7,11 @@
       </div>
 
       <el-table :data="tasks" size="large" style="margin-top: 16px" v-loading="loading">
+        <el-table-column label="ID" width="72" align="center">
+          <template #default="{ row }">
+            <span class="task-id" :title="`点击复制任务ID ${row.id}`" @click="copyId(row.id)">{{ row.id }}</span>
+          </template>
+        </el-table-column>
         <el-table-column prop="name" label="任务" min-width="200" show-overflow-tooltip />
         <el-table-column prop="train_date" label="日期" width="100" />
         <el-table-column label="车次" width="170" show-overflow-tooltip>
@@ -66,6 +71,7 @@
 
 <script setup>
 import { onBeforeUnmount, onMounted, nextTick, ref } from 'vue'
+import { ElMessage } from 'element-plus'
 import { getTasks, deleteTask, startTask, stopTask, getTaskLogs, getSeatLabels } from '../api'
 import TaskDialog from './TaskDialog.vue'
 
@@ -98,6 +104,27 @@ async function start(row) { await startTask(row.id); loadTasks() }
 async function stop(row) { await stopTask(row.id); loadTasks() }
 async function remove(row) { await deleteTask(row.id); loadTasks() }
 
+async function copyId(id) {
+  const text = String(id)
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+    } else {
+      const ta = document.createElement('textarea')
+      ta.value = text
+      ta.style.position = 'fixed'
+      ta.style.opacity = '0'
+      document.body.appendChild(ta)
+      ta.select()
+      document.execCommand('copy')
+      document.body.removeChild(ta)
+    }
+    ElMessage.success(`已复制任务ID ${id}`)
+  } catch (e) {
+    ElMessage.warning(`复制失败，任务ID：${id}`)
+  }
+}
+
 async function showLogs(row) {
   logsVisible.value = true
   logTaskName.value = row.name
@@ -122,3 +149,20 @@ onMounted(async () => {
 })
 onBeforeUnmount(() => { clearInterval(timer); if (logTimer) clearInterval(logTimer) })
 </script>
+
+<style scoped>
+.task-id {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 4px;
+  color: #409eff;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+}
+.task-id:hover {
+  background: #ecf5ff;
+  color: #337ecc;
+}
+</style>

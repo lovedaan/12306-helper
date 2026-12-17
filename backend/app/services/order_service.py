@@ -254,7 +254,8 @@ async def buy_candidate_ticket(
 
     candidates: [{secret_str, train_no, train_code, seat_code, seat_key}] 按优先级排序
     多车次合并进一个候补单（secretList/hbTrain/plans 多段拼接）；
-    若多车次提交被拒绝则回退为仅提交优先级第一个车次。
+    若多车次提交被拒绝，只跳过 12306 明确点名"已满"的车次，其余车次逐个重试，
+    避免一个车次拥挤连坐整批候选。
     成功返回 {"trains": [车次列表], "seat_keys": [席别 key]}
     """
     step = on_progress or (lambda s, m: None)
@@ -267,31 +268,61 @@ async def buy_candidate_ticket(
     step("passengers", "获取乘车人信息")
     passenger_info = await build_candidate_passenger_info(client, passengers, enc_map)
 
-    attempt_lists = [candidates]
-    if len(candidates) > 1:
-        attempt_lists.append(candidates[:1])  # 多车次被拒时回退单车次
+    marked_full: set[str] = set()
 
+    def candidate_key(c: dict) -> str:
+        return f"{c.get('train_date')}|{c.get('train_no')}|{c.get('seat_code')}"
+
+    def mark_full(msg: str, cand: list[dict]):
+        """记录"候补已满"状态。12306 消息若点名具体车次则只标记该车次，避免连坐其他车次。"""
+        if not candidate_state.is_full_message(msg):
+            return
+        code = candidate_state.extract_full_train_code(msg)
+        for c in cand:
+            if code and c.get("train_code", "").upper() != code:
+                continue  # 明确是其他车次拥挤，本车次不标记
+            if not c.get("train_date"):
+                continue
+            key = candidate_key(c)
+            if key in marked_full:
+                continue
+            candidate_state.record_full(c["train_date"], c["train_no"], c["seat_code"])
+            marked_full.add(key)
+            step("full", f"{c.get('train_code') or code} 候补排队已满，已跳过该车次")
+
+    async def try_submit(cand: list[dict]) -> bool:
+        secret = "".join(f"{c['secret_str']}#{c['seat_code']}|" for c in cand)
+        await client.after_nate_chech_face(secret)
+        step("submit", f"提交候补需求（{len(cand)} 个车次组合）")
+        await client.after_nate_submit(secret)
+        return True
+
+    step("face", "人证核验检查")
     last_err: Exception | None = None
     submitted: list[dict] | None = None
-    secret_list = ""
 
-    for cand in attempt_lists:
-        secret_list = "".join(f"{c['secret_str']}#{c['seat_code']}|" for c in cand)
-        try:
-            step("face", "人证核验检查")
-            await client.after_nate_chech_face(secret_list)
-            step("submit", f"提交候补需求（{len(cand)} 个车次组合）")
-            await client.after_nate_submit(secret_list)
-            submitted = cand
-            break
-        except RailwayError as e:
-            last_err = e
-            # 12306 返回"候补订单较多"= 该车次席别候补排队已满，记录状态供列表置灰与调度器跳过
-            if candidate_state.is_full_message(str(e)):
-                for c in cand:
-                    if c.get("train_date"):
-                        candidate_state.record_full(c["train_date"], c["train_no"], c["seat_code"])
-            continue
+    # ① 先尝试批量提交全部候选（一个候补单覆盖多车次，成功率最高）
+    try:
+        if await try_submit(candidates):
+            submitted = candidates
+    except RailwayError as e:
+        last_err = e
+        mark_full(str(e), candidates)
+
+    # ② 批量失败：逐车次单独尝试，某个车次拥挤不影响其他车次。
+    #    这是关键修复——旧逻辑把整批车次都标记"已满"，导致一个车次拥挤后全部候选被跳过。
+    if not submitted:
+        for c in candidates:
+            if candidate_key(c) in marked_full:
+                continue  # 已被 12306 明确告知拥挤，跳过该车次，不浪费一次提交
+            try:
+                if await try_submit([c]):
+                    submitted = [c]
+                    break
+            except RailwayError as e:
+                last_err = e
+                mark_full(str(e), [c])  # 只标记这一个车次，不连坐
+                continue
 
     if not submitted:
         raise RailwayError(f"提交候补需求失败: {last_err}")
@@ -321,13 +352,17 @@ async def buy_candidate_ticket(
         else:
             raise
     step("wait", "候补排队确认")
-    await client.after_nate_query_queue()
+    queue = await client.after_nate_query_queue()
+    reserve_no = str(queue.get("reserve_no") or "").strip()
+    if not reserve_no:
+        raise RailwayError("候补排队确认未返回候补单号，12306 未生成候补订单")
 
     train_names = ",".join(c["train_code"] for c in submitted)
-    step("done", f"候补下单成功（{train_names}），请 30 分钟内到 12306 支付预付款")
+    step("done", f"候补下单成功（{train_names}），候补单号 {reserve_no}，请 30 分钟内到 12306 支付预付款")
     return {
-        "order_id": "",
+        "order_id": reserve_no,
         "jz_param": "",
+        "reserve_no": reserve_no,
         "trains": [c["train_code"] for c in submitted],
         "seat_keys": [c["seat_key"] for c in submitted],
     }

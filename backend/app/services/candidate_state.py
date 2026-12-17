@@ -7,6 +7,7 @@
 """
 import json
 import os
+import re
 import time
 
 from app.core.config import settings
@@ -56,6 +57,16 @@ def _key(train_date: str, train_no: str, seat_code: str) -> str:
 def is_full_message(msg: str) -> bool:
     """12306 返回的消息是否表示候补排队已满"""
     return "候补订单较多" in msg or "更换车次" in msg or "排队人数" in msg
+
+
+def extract_full_train_code(msg: str) -> str:
+    """从 12306 错误消息中提取具体车次号，用于精确标记"该车次已满"，避免连坐其他车次。
+
+    例："提交候补需求失败: 当前K7346车次二等座席别提交的候补订单较多" -> "K7346"
+    解析不出时返回空串（调用方退化为不标记或保守处理）。
+    """
+    m = re.search(r"([GDCZTKLY]\d{1,4})车次", msg or "")
+    return m.group(1).upper() if m else ""
 
 
 def record_full(train_date: str, train_no: str, seat_code: str):
